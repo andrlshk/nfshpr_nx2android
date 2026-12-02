@@ -5,12 +5,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent
 R8_JAR = ROOT / "tools" / "r8.jar"
-ANDROID_JAR = Path(r"C:\Users\Andrew\.gradle\caches\8.14.3\transforms\0e384a7765b6a3b7071cf2123bb437ea\transformed\android.jar")
+def find_android_jar():
+    if os.environ.get("ANDROID_JAR"):
+        return Path(os.environ["ANDROID_JAR"])
+    for sdk_env in ("ANDROID_SDK_ROOT", "ANDROID_HOME"):
+        sdk = os.environ.get(sdk_env)
+        if sdk:
+            plats = sorted((Path(sdk) / "platforms").glob("android-*/android.jar"), reverse=True)
+            if plats:
+                return plats[0]
+    return Path(r"C:\Users\Andrew\.gradle\caches\8.14.3\transforms\0e384a7765b6a3b7071cf2123bb437ea\transformed\android.jar")
+
+ANDROID_JAR = find_android_jar()
 BASE_APK = REPO / "apks" / "NeedForSpeedHotPursuitRemastered_racing_hud.apk"
 BUILD_DIR = ROOT / "build"
 CLASSES_DIR = BUILD_DIR / "classes"
 DEX_DIR = BUILD_DIR / "dex"
-OUT_APK = ROOT / "NFSHPR_Unified.apk"
+OUT_APK = ROOT / "Dimensity_NFSHPR_v1.2.1.apk"
 KEY_JSON = ROOT / "unified-signing-key.json"
 
 PKG = "org.nx2a.nfshpr"
@@ -37,7 +48,7 @@ CONFIG_CHANGES = (
     0x0100 | 0x0200 | 0x0400 | 0x0800 | 0x1000 | 0x2000 | 0x4000 | 0x10000000 | 0x40000000
 )
 
-MANIFEST = ("manifest", [(False, "package", PKG), (True, "versionCode", 196647), (True, "versionName", "1.0-beta")], [
+MANIFEST = ("manifest", [(False, "package", PKG), (True, "versionCode", 196658), (True, "versionName", "1.2.1-dimensity")], [
     ("uses-sdk", [(True, "minSdkVersion", MIN_SDK), (True, "targetSdkVersion", TARGET_SDK)], []),
     ("uses-permission", [(True, "name", "android.permission.VIBRATE")], []),
     ("uses-permission", [(True, "name", "android.permission.MANAGE_EXTERNAL_STORAGE")], []),
@@ -249,10 +260,13 @@ def main():
             entries.append(("assets/gamedata/manifest.txt", ("\n".join(manifest_lines) + "\n").encode("utf-8"), 4))
             print(f"Embedded {len(manifest_lines)} gamedata files into assets/gamedata/")
 
-    custom_dmhost = REPO / "nx2android" / "nxnative" / "dm" / "android" / "out" / "010029B0118E8000" / "libdmhost.so"
+    custom_dmhost = REPO / "nx2android" / "nxnative" / "dm" / "android" / "out" / "010029B0118E8000-release" / "libdmhost.so"
+    if not custom_dmhost.exists():
+        custom_dmhost = REPO / "nx2android" / "nxnative" / "dm" / "android" / "out" / "010029B0118E8000" / "libdmhost.so"
+    already_added = {name for name, _, _ in entries}
     with zipfile.ZipFile(BASE_APK) as zf:
         for name in zf.namelist():
-            if name in ("AndroidManifest.xml", "lib/arm64-v8a/libvulkan.ad07xx.so"):
+            if name in ("AndroidManifest.xml", "lib/arm64-v8a/libvulkan.ad07xx.so") or name.startswith("META-INF/") or name in already_added:
                 continue
             if name == "lib/arm64-v8a/libdmhost.so" and custom_dmhost.exists():
                 entries.append((name, custom_dmhost.read_bytes(), 16384))
@@ -261,12 +275,42 @@ def main():
             align = 16384 if name.endswith(".so") else 4
             entries.append((name, zf.read(name), align))
 
+    BUNDLED_EXTRA_SOS = {
+        "libvulkan.purple.so",
+        "libvulkan_panfrost.so",
+        "libvulkan_panfrost_jm.so",
+        "libadrenotools.so",
+        "libhook_impl.so",
+        "libmain_hook.so",
+        "libfile_redirect_hook.so",
+        "libgsl_alloc_hook.so",
+    }
+    seen_libs = {name for name, _, _ in entries}
     extra_dir = ROOT / "extra_libs"
     if extra_dir.exists():
         for so in sorted(extra_dir.glob("*.so")):
-            if so.name != "libvulkan.purple.so":
+            if so.name not in BUNDLED_EXTRA_SOS:
                 continue
-            entries.append((f"lib/arm64-v8a/{so.name}", so.read_bytes(), 16384))
+            target_name = f"lib/arm64-v8a/{so.name}"
+            if target_name in seen_libs:
+                entries = [(n, d, a) for (n, d, a) in entries if n != target_name]
+            entries.append((target_name, so.read_bytes(), 16384))
+            seen_libs.add(target_name)
+            print(f"Bundled extra library: {target_name} ({so.stat().st_size} bytes)")
+        for doc in ("PanVK-NOTICE.txt", "PanVK-MANIFEST.json"):
+            doc_path = extra_dir / doc
+            if doc_path.is_file():
+                entries.append((f"assets/licenses/{doc}", doc_path.read_bytes(), 4))
+
+    dmhost_out_dir = custom_dmhost.parent
+    if dmhost_out_dir.exists():
+        for helper in ("libadrenotools.so", "libhook_impl.so", "libmain_hook.so", "libfile_redirect_hook.so", "libgsl_alloc_hook.so"):
+            hp = dmhost_out_dir / helper
+            target_name = f"lib/arm64-v8a/{helper}"
+            if hp.is_file() and target_name not in seen_libs:
+                entries.append((target_name, hp.read_bytes(), 16384))
+                seen_libs.add(target_name)
+                print(f"Bundled adrenotools library from build out: {target_name}")
 
     z, cd, eocd = build_zip(entries)
     apk = sign_v2(z, cd, eocd, k, crt)

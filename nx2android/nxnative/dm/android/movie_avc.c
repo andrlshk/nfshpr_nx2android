@@ -11,6 +11,9 @@
 #include <string.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #define QMAX 16
 #define COLOR_YUV420_PLANAR 19   // MediaCodecInfo.CodecCapabilities: I420 (the software decoder's); every other format is read as semi-planar (21, Qualcomm's 0x7fa30c04 venus NV12)
@@ -86,6 +89,8 @@ static int open_codec(mavc *a) {
     AMediaFormat_setString(f, AMEDIAFORMAT_KEY_MIME, "video/avc");
     AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_WIDTH, 1920); AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_HEIGHT, 1080);   // the decoder takes the real size from the SPS (an output format change)
     AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, 4 << 20);
+    AMediaFormat_setInt32(f, "low-latency", 1);
+    AMediaFormat_setInt32(f, "priority", 0);
     set_csd(f, AMEDIAFORMAT_KEY_CSD_0, a->sps, a->nsps); set_csd(f, AMEDIAFORMAT_KEY_CSD_1, a->pps, a->npps);
     media_status_t st = AMediaCodec_configure(a->mc, f, NULL, NULL, 0);
     if (st == AMEDIA_OK) st = AMediaCodec_start(a->mc);
@@ -120,9 +125,14 @@ static void keep_picture(mavc *a, const uint8_t *src, size_t n, int64_t pts) {
     uint8_t *ouv = o + (size_t)w * h;
     if (planar) {   // I420: U plane then V plane, half stride
         const uint8_t *u = src + uvoff, *v = u + (size_t)(s / 2) * (a->fslice / 2);
+        int w2 = w / 2;
         for (int r = 0; r < h / 2; r++) {
             const uint8_t *ur = u + (size_t)(a->ct / 2 + r) * (s / 2) + a->cl / 2, *vr = v + (size_t)(a->ct / 2 + r) * (s / 2) + a->cl / 2; uint8_t *d = ouv + (size_t)r * w;
-            for (int x = 0; x < w / 2; x++) { d[2 * x] = ur[x]; d[2 * x + 1] = vr[x]; }
+            int x = 0;
+#if defined(__aarch64__)
+            for (; x + 16 <= w2; x += 16) { uint8x16x2_t t = { { vld1q_u8(ur + x), vld1q_u8(vr + x) } }; vst2q_u8(d + 2 * x, t); }
+#endif
+            for (; x < w2; x++) { d[2 * x] = ur[x]; d[2 * x + 1] = vr[x]; }
         }
     } else for (int r = 0; r < h / 2; r++) memcpy(ouv + (size_t)r * w, src + uvoff + (size_t)(a->ct / 2 + r) * s + (a->cl & ~1), (size_t)w);
     if (a->nq == QMAX) { if (!a->red++) LOG("[RED] movie: AVC picture queue full, dropping the oldest picture"); free(a->q[0].nv12); memmove(a->q, a->q + 1, --a->nq * sizeof a->q[0]); }
@@ -193,11 +203,25 @@ static void nv12_rgba(const uint8_t *y, const uint8_t *uv, int pw, int ph, uint8
     int rv = hd ? 459 : 409, gu = hd ? 55 : 100, gv = hd ? 136 : 208, bu = hd ? 541 : 516;   // ×256, 8-bit video range (luma × 298)
     if (cw < w || chh < h) for (size_t i = 0; i < (size_t)w * h; i++) ((uint32_t *)dst)[i] = 0xff000000u;
     for (int r = 0; r < chh; r++) {
-        const uint8_t *yr = y + (size_t)r * pw, *cr = uv + (size_t)(r / 2) * pw; uint8_t *o = dst + (size_t)r * w * 4;
-        for (int x = 0; x < cw; x++) {
+        const uint8_t *yr = y + (size_t)r * pw, *cr = uv + (size_t)(r / 2) * pw;
+        uint32_t *o = (uint32_t *)(dst + (size_t)r * w * 4);
+        int x = 0;
+        for (; x + 1 < cw; x += 2) {
+            int u = cr[x] - 128, v = cr[x + 1] - 128;
+            int dr = rv * v + 128, dg = -gu * u - gv * v + 128, db = bu * u + 128;
+            int c0 = 298 * (yr[x] - 16), c1 = 298 * (yr[x + 1] - 16);
+            int r0 = (c0 + dr) >> 8, g0 = (c0 + dg) >> 8, b0 = (c0 + db) >> 8;
+            int r1 = (c1 + dr) >> 8, g1 = (c1 + dg) >> 8, b1 = (c1 + db) >> 8;
+            r0 = r0 < 0 ? 0 : r0 > 255 ? 255 : r0; g0 = g0 < 0 ? 0 : g0 > 255 ? 255 : g0; b0 = b0 < 0 ? 0 : b0 > 255 ? 255 : b0;
+            r1 = r1 < 0 ? 0 : r1 > 255 ? 255 : r1; g1 = g1 < 0 ? 0 : g1 > 255 ? 255 : g1; b1 = b1 < 0 ? 0 : b1 > 255 ? 255 : b1;
+            o[x] = 0xff000000u | (uint32_t)r0 | ((uint32_t)g0 << 8) | ((uint32_t)b0 << 16);
+            o[x + 1] = 0xff000000u | (uint32_t)r1 | ((uint32_t)g1 << 8) | ((uint32_t)b1 << 16);
+        }
+        if (x < cw) {
             int c = 298 * (yr[x] - 16), u = cr[x & ~1] - 128, v = cr[(x & ~1) + 1] - 128;
             int R = (c + rv * v + 128) >> 8, G = (c - gu * u - gv * v + 128) >> 8, B = (c + bu * u + 128) >> 8;
-            o[4 * x] = (uint8_t)(R < 0 ? 0 : R > 255 ? 255 : R); o[4 * x + 1] = (uint8_t)(G < 0 ? 0 : G > 255 ? 255 : G); o[4 * x + 2] = (uint8_t)(B < 0 ? 0 : B > 255 ? 255 : B); o[4 * x + 3] = 255;
+            R = R < 0 ? 0 : R > 255 ? 255 : R; G = G < 0 ? 0 : G > 255 ? 255 : G; B = B < 0 ? 0 : B > 255 ? 255 : B;
+            o[x] = 0xff000000u | (uint32_t)R | ((uint32_t)G << 8) | ((uint32_t)B << 16);
         }
     }
 }

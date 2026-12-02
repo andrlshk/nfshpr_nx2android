@@ -21,7 +21,7 @@ A fork of [nx2android](https://github.com/shirai91/nx2android) (MIT License) wit
 
 ### Hardware Auto-Detection
 - **Snapdragon (Adreno 6xx/7xx):** Turnip (`libvulkan.purple.so`), `GMEM ON` (`TU_DEBUG=startup,nocb`).
-- **MediaTek (Mali / Immortalis):** System Vulkan, `GMEM OFF` (`TU_DEBUG=startup,nocb,sysmem`), native Mali fixes (`spv_no_clip`, `dualSrcBlend` fallback, `gralloc_extra`).
+- **MediaTek (Dimensity / Mali / Immortalis):** Bundled **PanVK 1.4.363** (JimVulkan r10: `libvulkan_panfrost_jm.so` / `libvulkan_panfrost.so`) on Android 11+ with `/dev/mali0` and 4 KB pages, with automatic fallback to System Vulkan; includes `MESA_GRALLOC_LINEAR=1`, safe PanVK `vkCreateDevice` feature filtering, Dimensity driver-thread core offload, host query reset (`vkResetQueryPool`), deferred offscreen attachment clears, native R32F blend clamping, per-driver pipeline/prewarm caches, `MAILBOX`→`FIFO` swapchain fallback, and Mali fixes (`spv_no_clip`, `dualSrcBlend` fallback, `gralloc_extra`).
 - **Adreno 8xx / Others:** System Vulkan.
 
 ### Repository Structure
@@ -60,7 +60,7 @@ When reporting bugs, please include your **phone model / SoC** and attach the **
 
 ### Автоопределение железа
 - **Snapdragon (Adreno 6xx/7xx):** Turnip (`libvulkan.purple.so`), `GMEM ON` (`TU_DEBUG=startup,nocb`).
-- **MediaTek (Mali / Immortalis):** Системный Vulkan, `GMEM OFF` (`TU_DEBUG=startup,nocb,sysmem`), нативные Mali-фиксы (`spv_no_clip`, фоллбэк `dualSrcBlend`, `gralloc_extra`).
+- **MediaTek (Dimensity / Mali / Immortalis):** Встроенный **PanVK 1.4.363** (JimVulkan r10: `libvulkan_panfrost_jm.so` / `libvulkan_panfrost.so`) на Android 11+ с `/dev/mali0` и страницами 4 КБ (с автофоллбэком на системный Vulkan); включены `MESA_GRALLOC_LINEAR=1`, безопасная фильтрация фич `vkCreateDevice` под PanVK, вынос потоков драйвера с prime-ядра на Dimensity, хост-сброс запросов (`vkResetQueryPool`), отложенная очистка буферов, нативные R32F-буферы без некорректного блендинга, раздельные кэши конвейеров/прогрева по драйверу, фоллбэк `MAILBOX`→`FIFO` и Mali-фиксы (`spv_no_clip`, фоллбэк `dualSrcBlend`, `gralloc_extra`).
 - **Adreno 8xx / прочие:** Системный Vulkan.
 
 ### Структура

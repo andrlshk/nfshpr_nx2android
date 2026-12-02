@@ -112,46 +112,109 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL vk_validation_msg(VkDebugUtilsMessageSever
     return VK_FALSE;
 }
 
+static int is_panvk_name(const char *s) {
+    return s && (strstr(s, "panfrost") || strstr(s, "panvk") || strstr(s, "PanVK"));
+}
+
+void vk_driver_cache_path(char *out, size_t cap, const char *root, const char *base) {
+    const char *tag = V.driver_tag[0] ? V.driver_tag : "system";
+    snprintf(out, cap, "%s/%s_%s.bin", root, base, tag);
+}
+
 // Whether a driver offers a Vulkan 1.3 GPU (DM_VK_DRIVER: a Turnip built for another Adreno generation loads and then has none)
-static int drv_has_gpu(PFN_vkGetInstanceProcAddr g) {
+static int drv_has_gpu(PFN_vkGetInstanceProcAddr g, int want_panvk) {
     PFN_vkCreateInstance ci = (PFN_vkCreateInstance)g(NULL, "vkCreateInstance"); VkInstance in; int ok = 0;
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "dmhost", 1, "nxnative", 1, VK_API_VERSION_1_3};
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 0, NULL};
     if (!ci || ci(&ici, NULL, &in)) return 0;
     PFN_vkEnumeratePhysicalDevices ep = (PFN_vkEnumeratePhysicalDevices)g(in, "vkEnumeratePhysicalDevices");
     PFN_vkGetPhysicalDeviceProperties gp = (PFN_vkGetPhysicalDeviceProperties)g(in, "vkGetPhysicalDeviceProperties");
+    PFN_vkGetPhysicalDeviceProperties2 gp2 = (PFN_vkGetPhysicalDeviceProperties2)g(in, "vkGetPhysicalDeviceProperties2");
     PFN_vkDestroyInstance di = (PFN_vkDestroyInstance)g(in, "vkDestroyInstance");
     VkPhysicalDevice pd[8]; uint32_t n = 8;
-    if (ep && gp && ep(in, &n, pd) >= 0) for (uint32_t i = 0; i < n && !ok; i++) { VkPhysicalDeviceProperties p; gp(pd[i], &p); ok = p.apiVersion >= VK_API_VERSION_1_3;
-        VKLOG("DM_VK_DRIVER: %s, Vulkan %u.%u, driver version 0x%x", p.deviceName, VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), p.driverVersion); }
+    if (ep && gp && ep(in, &n, pd) >= 0) for (uint32_t i = 0; i < n && !ok; i++) {
+        VkPhysicalDeviceProperties p; gp(pd[i], &p);
+        VkPhysicalDeviceDriverProperties dp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        if (gp2 && p.apiVersion >= VK_API_VERSION_1_2) {
+            VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dp};
+            gp2(pd[i], &p2);
+        }
+        int ver_ok = p.apiVersion >= VK_API_VERSION_1_3;
+        int drv_ok = !want_panvk || (p.vendorID == 0x13b5 && (!dp.driverID || dp.driverID == VK_DRIVER_ID_MESA_PANVK));
+        ok = ver_ok && drv_ok;
+        VKLOG("DM_VK_DRIVER: %s (vendor %#x, driverID %u), Vulkan %u.%u.%u, driver version 0x%x%s",
+              p.deviceName, p.vendorID, (unsigned)dp.driverID,
+              VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion),
+              p.driverVersion, ok ? "" : " (rejected)");
+    }
     if (di) di(in, NULL);
     return ok;
 }
 
+void dm_perf_driver_offload_begin(void);
+void dm_perf_driver_offload_end(void);
+
 void vk_init(void) {
     static int done; if (done) return; done = 1;
-    // DM_VK_DRIVER=<library>: a Vulkan driver the APK carries (Mesa's Turnip for Adreno; porter --vulkan-driver), loaded through libadrenotools (BSD-2-Clause), which the
+    // DM_VK_DRIVER=<library>: a Vulkan driver the APK carries (Mesa's Turnip for Adreno, Mesa's PanVK for MediaTek/Mali), loaded through libadrenotools (BSD-2-Clause), which the
     // APK carries beside it with its hook libraries: a second copy of the system's loader in a linker namespace of its own, whose driver is this library. The loader keeps
-    // making the surface and the swapchain, which Turnip on Android has none of (the platform loader makes them over VK_ANDROID_native_buffer). TOTKDroid, a port of Tears
-    // of the Kingdom 1.4.3 that also replays NVN on Vulkan, measured its Great Sky Island forest at GPU 16-17 ms a frame on Turnip on an Adreno 830 (docs/FPS-2026-10-31.md),
-    // against 22-27 ms here on Qualcomm's driver. A driver that does not load, or offers no Vulkan 1.3 GPU, leaves the system's
-    const char *drv = getenv("DM_VK_DRIVER"); void *lib = NULL;
+    // making the surface and the swapchain, which Turnip/PanVK on Android have none of (the platform loader makes them over VK_ANDROID_native_buffer).
+    const char *drv = getenv("DM_VK_DRIVER"); void *lib = NULL; int using_panvk = 0;
+    char drv_selected[256] = "";
+    dm_perf_driver_offload_begin();
     if (drv && *drv) {
+        snprintf(drv_selected, sizeof drv_selected, "%s", drv);
         Dl_info di; char dir[512] = "", dirs[520] = "";   // the APK's extracted libraries (mkapk.py: extractNativeLibs), where adrenotools finds its hooks and the driver
         if (dladdr((void *)vk_init, &di) && di.dli_fname && strrchr(di.dli_fname, '/')) {
             snprintf(dir, sizeof dir, "%.*s", (int)(strrchr(di.dli_fname, '/') - di.dli_fname), di.dli_fname); snprintf(dirs, sizeof dirs, "%s/", dir); }
-        void *at = dlopen("libadrenotools.so", RTLD_NOW | RTLD_LOCAL);
-        void *(*open_vk)(int, int, const char *, const char *, const char *, const char *, const char *, void **) =
-            at ? (void *(*)(int, int, const char *, const char *, const char *, const char *, const char *, void **))dlsym(at, "adrenotools_open_libvulkan") : NULL;
-        if (!open_vk || !*dir) VKLOG("[RED] DM_VK_DRIVER %s: no libadrenotools in the APK (%s); the system's driver instead", drv, at ? "no adrenotools_open_libvulkan" : dlerror());
-        else if (!(lib = open_vk(RTLD_NOW | RTLD_LOCAL, 1 /* ADRENOTOOLS_DRIVER_CUSTOM */, NULL, dir, dirs, drv, NULL, NULL)))
-            VKLOG("[RED] DM_VK_DRIVER %s: adrenotools could not load it from %s; the system's driver instead", drv, dir);
-        else if (!(p_vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr")) || !drv_has_gpu(p_vkGetInstanceProcAddr)) {
-            VKLOG("[RED] DM_VK_DRIVER %s: no Vulkan 1.3 GPU through it; the system's driver instead", drv); lib = NULL; }   // (left loaded: a driver does not always unload cleanly)
-        else VKLOG("Vulkan driver %s through adrenotools, not the system's (%s)", drv, dir);
+        int want_panvk = is_panvk_name(drv_selected);
+        int panvk_ok = 1;
+        if (want_panvk) {
+            if (access("/dev/mali0", R_OK | W_OK) != 0) {
+                VKLOG("[RED] DM_VK_DRIVER %s: /dev/mali0 is not accessible (%s); falling back to system Vulkan", drv_selected, strerror(errno));
+                panvk_ok = 0;
+            } else if (getpagesize() != 4096) {
+                VKLOG("[RED] DM_VK_DRIVER %s: bundled PanVK requires 4 KB pages (device has %d); falling back to system Vulkan", drv_selected, getpagesize());
+                panvk_ok = 0;
+            } else {
+                const char *jm = getenv("DM_PANVK_JM");
+                if (jm && atoi(jm) && !strcmp(drv_selected, "libvulkan_panfrost.so") && *dir) {
+                    char jm_path[640]; snprintf(jm_path, sizeof jm_path, "%s/libvulkan_panfrost_jm.so", dir);
+                    if (access(jm_path, R_OK) == 0) snprintf(drv_selected, sizeof drv_selected, "libvulkan_panfrost_jm.so");
+                } else if (!strcmp(drv_selected, "libvulkan_panfrost_jm.so") && *dir) {
+                    char jm_path[640]; snprintf(jm_path, sizeof jm_path, "%s/libvulkan_panfrost_jm.so", dir);
+                    if (access(jm_path, R_OK) != 0) snprintf(drv_selected, sizeof drv_selected, "libvulkan_panfrost.so");
+                }
+                // MediaTek gralloc often cannot scan out PanVK's AFBC-compressed window buffers (blank/corrupted screen).
+                const char *lin_env = getenv("DM_PANVK_LINEAR");
+                const char *mesa_lin = getenv("MESA_GRALLOC_LINEAR");
+                const char *lin = (lin_env && !strcmp(lin_env, "0")) || (mesa_lin && !strcmp(mesa_lin, "0")) ? "0" : "1";
+                setenv("MESA_GRALLOC_LINEAR", lin, 1);
+                setenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 0);
+                setenv("PANVK_KBASE_DVFS", "auto", 0);
+                const char *bq = getenv("DM_PANVK_BATCH_QUERIES");
+                setenv("R10_PANVK_DEFER_OCCLUSION", (bq && !strcmp(bq, "0")) ? "0" : "1", 0);
+                VKLOG("PanVK pre-init: ICD=%s, MESA_GRALLOC_LINEAR=%s, R10_PANVK_DEFER_OCCLUSION=%s",
+                      drv_selected, lin, getenv("R10_PANVK_DEFER_OCCLUSION"));
+            }
+        }
+        if (panvk_ok) {
+            void *at = dlopen("libadrenotools.so", RTLD_NOW | RTLD_LOCAL);
+            void *(*open_vk)(int, int, const char *, const char *, const char *, const char *, const char *, void **) =
+                at ? (void *(*)(int, int, const char *, const char *, const char *, const char *, const char *, void **))dlsym(at, "adrenotools_open_libvulkan") : NULL;
+            if (!open_vk || !*dir) VKLOG("[RED] DM_VK_DRIVER %s: no libadrenotools in the APK (%s); the system's driver instead", drv_selected, at ? "no adrenotools_open_libvulkan" : dlerror());
+            else if (!(lib = open_vk(RTLD_NOW | RTLD_LOCAL, 1 /* ADRENOTOOLS_DRIVER_CUSTOM */, NULL, dir, dirs, drv_selected, NULL, NULL)))
+                VKLOG("[RED] DM_VK_DRIVER %s: adrenotools could not load it from %s; the system's driver instead", drv_selected, dir);
+            else if (!(p_vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr")) || !drv_has_gpu(p_vkGetInstanceProcAddr, want_panvk)) {
+                VKLOG("[RED] DM_VK_DRIVER %s: no compatible Vulkan 1.3 GPU through it; the system's driver instead", drv_selected); lib = NULL; }   // (left loaded: a driver does not always unload cleanly)
+            else {
+                using_panvk = want_panvk;
+                VKLOG("Vulkan driver %s through adrenotools, not the system's (%s)", drv_selected, dir);
+            }
+        }
     }
     if (!lib) {
-        if (!(lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL))) die("[vk] libvulkan.so: %s", dlerror());
+        if (!(lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL))) { dm_perf_driver_offload_end(); die("[vk] libvulkan.so: %s", dlerror()); }
         p_vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
     }
     vkCreateInstance = (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(NULL, "vkCreateInstance");
@@ -178,8 +241,22 @@ void vk_init(void) {
     // the device names itself before any check below can stop: a Moto g 5G 2024's log (Adreno 619) ended at the timeline check with no GPU or driver named.
     // driver: as Qualcomm encodes it (VK_MAKE_VERSION: 512.530.0), with the raw value for other vendors
     { uint32_t d = V.props.driverVersion;
-      VKLOG("GPU %s (vendor %#x, device %#x), Vulkan %u.%u.%u, driver %u.%u.%u (%#x)", V.props.deviceName, V.props.vendorID, V.props.deviceID, VK_API_VERSION_MAJOR(V.props.apiVersion),
-            VK_API_VERSION_MINOR(V.props.apiVersion), VK_API_VERSION_PATCH(V.props.apiVersion), d >> 22, d >> 12 & 0x3ff, d & 0xfff, d); }
+      VkPhysicalDeviceDriverProperties dp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+      if (V.props.apiVersion >= VK_API_VERSION_1_2) {
+          VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dp};
+          vkGetPhysicalDeviceProperties2(V.pd, &p2);
+      }
+      V.is_mali = V.props.vendorID == 0x13b5;
+      V.is_panvk = using_panvk || dp.driverID == VK_DRIVER_ID_MESA_PANVK;
+      const char *tag = V.is_panvk ? "panvk" : dp.driverID == VK_DRIVER_ID_MESA_TURNIP ? "turnip" : V.is_mali ? "mali" : "system";
+      snprintf(V.driver_tag, sizeof V.driver_tag, "%s", tag);
+      { const char *e = getenv("DM_PANVK_DEFER_CLEARS"); V.opt_defer_clears = e && *e ? atoi(e) != 0 : (V.is_panvk || V.is_mali); }
+      { const char *e = getenv("DM_PANVK_HOST_QUERY_RESET"); V.opt_host_query_reset = e && *e ? atoi(e) != 0 : 1; }
+      { const char *e = getenv("DM_VK_NATIVE_R32F"); V.opt_native_r32f = e && *e ? atoi(e) != 0 : 1; }
+      VKLOG("GPU %s (vendor %#x, device %#x, driverID %u [%s]), Vulkan %u.%u.%u, driver %u.%u.%u (%#x)",
+            V.props.deviceName, V.props.vendorID, V.props.deviceID, (unsigned)dp.driverID, V.driver_tag,
+            VK_API_VERSION_MAJOR(V.props.apiVersion), VK_API_VERSION_MINOR(V.props.apiVersion), VK_API_VERSION_PATCH(V.props.apiVersion),
+            d >> 22, d >> 12 & 0x3ff, d & 0xfff, d); }
     uint32_t qn = 0; vkGetPhysicalDeviceQueueFamilyProperties(V.pd, &qn, NULL);
     VkQueueFamilyProperties qp[16]; if (qn > 16) qn = 16; vkGetPhysicalDeviceQueueFamilyProperties(V.pd, &qn, qp);
     V.qf = 0; while (V.qf < qn && (qp[V.qf].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) V.qf++;
@@ -251,12 +328,15 @@ void vk_init(void) {
     VkPhysicalDeviceFeatures2 fx = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fxf};
     vkGetPhysicalDeviceFeatures2(V.pd, &fx);
     // transform feedback (NVN BeginTransformFeedback; gfx_vk_exec.c xfb_*): Xenoblade Chronicles 3 captures particle state with it
-    V.has_xfb = fxf.transformFeedback && has_ext(ex, ne, "VK_EXT_transform_feedback"); fxf.geometryStreams = 0;
+    V.has_xfb = fxf.transformFeedback && is_on(on, non, "VK_EXT_transform_feedback"); fxf.geometryStreams = 0;
     fr2.robustBufferAccess2 = 0; fr2.robustImageAccess2 = 0;   // nullDescriptor only: unbound slots read 0 without a dummy
-    V.has_custom_border = fcb.customBorderColors && has_ext(ex, ne, "VK_EXT_custom_border_color");
-    V.has_robust2 = fr2.nullDescriptor && has_ext(ex, ne, "VK_EXT_robustness2");
-    V.has_depth_clip_ctl = fdc.depthClipControl && has_ext(ex, ne, "VK_EXT_depth_clip_control");
-    V.has_dtiming = has_ext(ex, ne, "VK_GOOGLE_display_timing");   // frame pacing on the display (gfx_vk_present.c pace_*)
+    V.has_custom_border = fcb.customBorderColors && is_on(on, non, "VK_EXT_custom_border_color");
+    V.has_robust2 = fr2.nullDescriptor && is_on(on, non, "VK_EXT_robustness2");
+    V.has_depth_clip_ctl = fdc.depthClipControl && is_on(on, non, "VK_EXT_depth_clip_control");
+    V.has_ahb = is_on(on, non, "VK_ANDROID_external_memory_android_hardware_buffer");
+    V.has_host_query_reset = v12 ? f12.hostQueryReset : featx(xf, nxf, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES)[0];
+    int has_u8 = fu8.indexTypeUint8 && is_on(on, non, "VK_EXT_index_type_uint8");
+    V.has_dtiming = is_on(on, non, "VK_GOOGLE_display_timing");   // frame pacing on the display (gfx_vk_present.c pace_*)
     V.has_clip = ff.features.shaderClipDistance && V.props.limits.maxClipDistances >= 8;   // (Mali-G57: none; gfx_vk_shader.c spv_no_clip)
     V.has_dual = ff.features.dualSrcBlend;   // (Mali-G57 has none: SRC1 blend factors fall back to the shader's first output, gfx_vk_exec.c)
     V.has_bc = ff.features.textureCompressionBC; V.has_astc = ff.features.textureCompressionASTC_LDR; V.has_gs = ff.features.geometryShader;
@@ -278,24 +358,44 @@ void vk_init(void) {
       if (pin && (!st || (pin & (pin - 1)) || pin < V.sg_min || pin > V.sg_max)) VKLOG("[RED] DM_VK_SUBGROUP_PIN=%u: the device cannot pin fragment or compute shaders to it (sizes %u-%u, pinnable stages %#x): the driver picks", pin, V.sg_min, V.sg_max, pinnable);
       else if (pin) { V.sg_pin_stages = st; V.sg_pin = (VkPipelineShaderStageRequiredSubgroupSizeCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, NULL, pin};
                       VKLOG("subgroups: stages %#x pinned to %u lanes (DM_VK_SUBGROUP_PIN)", st, pin); } }
-    // enable: everything the shaders may use that the device has
+    // enable: everything the shaders may use that the device has (on PanVK, keep unused/experimental device features off so vkCreateDevice stays clean and stable)
     VkPhysicalDeviceFeatures en = ff.features; en.robustBufferAccess = 0; en.shaderFloat64 = 0;
+    f11.protectedMemory = 0;
     f12.bufferDeviceAddressCaptureReplay = 0; f12.bufferDeviceAddressMultiDevice = 0;
     featx(xf, nxf, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES)[1] = featx(xf, nxf, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES)[2] = 0;   // (its extension's: the same two)
     f13.robustImageAccess = 0;
-    fcb.pNext = NULL; fr2.pNext = V.has_custom_border ? (void *)&fcb : NULL; fdc.pNext = V.has_robust2 ? (void *)&fr2 : (V.has_custom_border ? (void *)&fcb : NULL);
-    fu8.pNext = V.has_depth_clip_ctl ? (void *)&fdc : fdc.pNext;
-    fxf.pNext = &fu8;
-    VkBaseOutStructure *t = ff.pNext; while (t->pNext) t = t->pNext;   // the queried chain (core / promoted features), then the extensions'
-    t->pNext = V.has_xfb ? (VkBaseOutStructure *)&fxf : (VkBaseOutStructure *)&fu8;
+    if (V.is_panvk) {
+        en.sparseBinding = 0; en.sparseResidencyBuffer = 0; en.sparseResidencyImage2D = 0; en.sparseResidencyImage3D = 0;
+        en.sparseResidency2Samples = 0; en.sparseResidency4Samples = 0; en.sparseResidency8Samples = 0; en.sparseResidency16Samples = 0;
+        en.sparseResidencyAliased = 0; en.variableMultisampleRate = 0; en.inheritedQueries = 0; en.pipelineStatisticsQuery = 0;
+        en.shaderResourceResidency = 0; en.shaderResourceMinLod = 0; en.alphaToOne = 0; en.logicOp = 0;
+        en.wideLines = 0; en.largePoints = 0; en.shaderTessellationAndGeometryPointSize = 0;
+        f12.vulkanMemoryModel = 0; f12.vulkanMemoryModelDeviceScope = 0; f12.vulkanMemoryModelAvailabilityVisibilityChains = 0;
+        if (!V.has_timeline) f12.timelineSemaphore = 0;
+        f13.pipelineCreationCacheControl = 0; f13.privateData = 0;
+    }
+    VkBaseOutStructure *ext_chain = NULL;
+    if (V.has_custom_border) { fcb.pNext = ext_chain; ext_chain = (VkBaseOutStructure *)&fcb; }
+    if (V.has_robust2) { fr2.pNext = ext_chain; ext_chain = (VkBaseOutStructure *)&fr2; }
+    if (V.has_depth_clip_ctl) { fdc.pNext = ext_chain; ext_chain = (VkBaseOutStructure *)&fdc; }
+    if (has_u8) { fu8.pNext = ext_chain; ext_chain = (VkBaseOutStructure *)&fu8; }
+    if (V.has_xfb) { fxf.pNext = ext_chain; ext_chain = (VkBaseOutStructure *)&fxf; }
+    if (ff.pNext) {
+        VkBaseOutStructure *t = ff.pNext; while (t->pNext) t = t->pNext;
+        t->pNext = ext_chain;
+    } else ff.pNext = ext_chain;
     VkPhysicalDeviceFeatures2 enf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, ff.pNext, en};
     float prio = 1;
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, V.qf, 1, &prio};
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enf, 0, 1, &qci, 0, NULL, non, on, NULL};
-    VKCHK(vkCreateDevice(V.pd, &dci, NULL, &V.dev));
+    VkResult dev_r = vkCreateDevice(V.pd, &dci, NULL, &V.dev);
+    dm_perf_driver_offload_end();
+    VKCHK(dev_r);
     vkGetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)p_vkGetInstanceProcAddr(V.inst, "vkGetDeviceProcAddr");
-#define VK_LOADD(f) f = (PFN_##f)vkGetDeviceProcAddr(V.dev, #f); if (!f) f = (PFN_##f)vkGetDeviceProcAddr(V.dev, #f "KHR"); if (!f) f = (PFN_##f)p_vkGetInstanceProcAddr(V.inst, #f);   // a promoted function by its extension's name (Vulkan 1.1 / 1.2 devices)
+#define VK_LOADD(f) f = (PFN_##f)vkGetDeviceProcAddr(V.dev, #f); if (!f) f = (PFN_##f)vkGetDeviceProcAddr(V.dev, #f "KHR"); if (!f) f = (PFN_##f)vkGetDeviceProcAddr(V.dev, #f "EXT"); if (!f) f = (PFN_##f)p_vkGetInstanceProcAddr(V.inst, #f);   // a promoted function by its extension's name (Vulkan 1.1 / 1.2 devices)
     VK_DEV_FNS(VK_LOADD)
+    if (V.has_host_query_reset && !vkResetQueryPool) V.has_host_query_reset = 0;
+    if (V.has_ahb && !vkGetAndroidHardwareBufferPropertiesANDROID) V.has_ahb = 0;
     // A driver can report the timeline-semaphore feature (and Vulkan 1.3) and still export no vkWaitSemaphores: the emulator's ranchu / gfxstream driver does
     // (both the device and the instance dispatcher return null for it and for vkGetSemaphoreCounterValue), and the first wait then called address 0
     // (SIGSEGV pc=0, lr=wait_fence+0x70, thread 'dm-vk-complete', South Park: The Stick of Truth). The feature query is not proof the entry points load:
@@ -308,14 +408,16 @@ void vk_init(void) {
     vkGetDeviceQueue(V.dev, V.qf, 0, &V.q);
     VkPipelineCacheCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     char path[1024]; const char *root = getenv("DM_ROOT"); void *data = NULL; size_t dn = 0;
-    if (root && !getenv("DM_VK_NOPCACHE")) { snprintf(path, sizeof path, "%s/vk_pipeline_cache.bin", root); FILE *f = fopen(path, "rb");   // DM_VK_NOPCACHE=1: start empty
+    if (root && !getenv("DM_VK_NOPCACHE")) { vk_driver_cache_path(path, sizeof path, root, "vk_pipeline_cache"); FILE *f = fopen(path, "rb");   // DM_VK_NOPCACHE=1: start empty
         if (f) { fseek(f, 0, SEEK_END); dn = (size_t)ftell(f); fseek(f, 0, SEEK_SET); data = malloc(dn); if (fread(data, 1, dn, f) != dn) dn = 0; fclose(f); } }
     pci.initialDataSize = dn; pci.pInitialData = data;
     if (vkCreatePipelineCache(V.dev, &pci, NULL, &V.pcache)) { pci.initialDataSize = 0; pci.pInitialData = NULL; VKCHK(vkCreatePipelineCache(V.dev, &pci, NULL, &V.pcache)); }
     free(data); free(ex);
-    VKLOG("%s, Vulkan %u.%u, driver %#x; timeline semaphores %s, BC %s, ASTC %s, geometry shaders %s, nullDescriptor %s, custom border colours %s, depth clip control %s, transform feedback %s; pipeline cache %zu bytes",
-          V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion), VK_API_VERSION_MINOR(V.props.apiVersion), V.props.driverVersion, V.has_timeline ? "yes" : "no (fences)",
-          V.has_bc ? "yes" : "no (decoded on the CPU)", V.has_astc ? "yes" : "no", V.has_gs ? "yes" : "no", V.has_robust2 ? "yes" : "no", V.has_custom_border ? "yes" : "no", V.has_depth_clip_ctl ? "yes" : "no", V.has_xfb ? "yes" : "no", dn);
+    VKLOG("%s [%s], Vulkan %u.%u, driver %#x; timeline semaphores %s, hostQueryReset %s, AHB %s, BC %s, ASTC %s, geometry shaders %s, nullDescriptor %s, custom border colours %s, depth clip control %s, transform feedback %s; opts deferClears=%d nativeR32F=%d; pipeline cache %zu bytes",
+          V.props.deviceName, V.driver_tag, VK_API_VERSION_MAJOR(V.props.apiVersion), VK_API_VERSION_MINOR(V.props.apiVersion), V.props.driverVersion, V.has_timeline ? "yes" : "no (fences)",
+          V.has_host_query_reset && V.opt_host_query_reset ? "yes" : "no", V.has_ahb ? "yes" : "no",
+          V.has_bc ? "yes" : "no (decoded on the CPU)", V.has_astc ? "yes" : "no", V.has_gs ? "yes" : "no", V.has_robust2 ? "yes" : "no", V.has_custom_border ? "yes" : "no", V.has_depth_clip_ctl ? "yes" : "no", V.has_xfb ? "yes" : "no",
+          V.opt_defer_clears, V.opt_native_r32f, dn);
     if (mem_diag_on()) VKLOG("[memdiag] enabled storage-image features: extended-formats %s, read-without-format %s, write-without-format %s",
         en.shaderStorageImageExtendedFormats ? "yes" : "no", en.shaderStorageImageReadWithoutFormat ? "yes" : "no", en.shaderStorageImageWriteWithoutFormat ? "yes" : "no");
     slots_init();
@@ -335,7 +437,7 @@ void vk_pipeline_cache_save(void) {
     size_t n = 0; if (vkGetPipelineCacheData(V.dev, V.pcache, &n, NULL) || !n || n == last) { pthread_mutex_unlock(&mu); return; }   // unchanged since the last save
     last = n; pthread_mutex_unlock(&mu);
     void *d = malloc(n); if (vkGetPipelineCacheData(V.dev, V.pcache, &n, d)) { free(d); return; }
-    char path[1024], tmp[1100]; snprintf(path, sizeof path, "%s/vk_pipeline_cache.bin", root); snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    char path[1024], tmp[1100]; vk_driver_cache_path(path, sizeof path, root, "vk_pipeline_cache"); snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "wb"); if (f) { fwrite(d, 1, n, f); fclose(f); rename(tmp, path); }
     free(d);
 }
@@ -424,6 +526,7 @@ static uint64_t ahb_cpu_usage(void) {
     return rarely ? AHARDWAREBUFFER_USAGE_CPU_READ_RARELY | AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY : AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
 }
 static int pool_zero_copy(vkpool_t *p, uint8_t *mem, uint64_t size) {
+    if (!V.has_ahb || !vkGetAndroidHardwareBufferPropertiesANDROID) { mem_diag_zc(0, "ahb-extension", size, "missing", -1); return -6; }
     AHardwareBuffer_Desc d = {(uint32_t)size, 1, 1, AHARDWAREBUFFER_FORMAT_BLOB, ahb_cpu_usage() | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER, 0, 0, 0};
     if (size > 0xffffffffull) { mem_diag_zc(0, "size", size, "limit", -1); return -1; }
     AHardwareBuffer *ahb; int ar = AHardwareBuffer_allocate(&d, &ahb);
@@ -498,25 +601,39 @@ static uint64_t zc_chunk(void) {
     if (c == 1) { const char *e = getenv("DM_VK_ZC_CHUNK_MB"); c = e && *e ? (uint64_t)atoi(e) << 20 : V.props.vendorID == 0x5143 ? 0x10000000ull : 0; }
     return c;
 }
-static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t end);
+static _Thread_local int g_next_pool_flags;
+void vk_pool_hint_flags(int flags) { g_next_pool_flags = flags; }
+static int mali_skip_zc_for_cached(int flags) {
+    // On MediaTek/Mali, zero-copy AHB pools use RARELY (uncached) CPU mappings so non-snooping GPUs
+    // never read stale cache lines. For NVN CPU_CACHED pools (0x4: video decoders, Bink reference
+    // frames, CPU-readback/UI buffers), uncached CPU reads drop bandwidth ~100x (5-6 FPS menus/videos).
+    // Keeping CPU_CACHED pools on cached copied storage (with explicit vkFlushMappedMemoryRanges)
+    // preserves full CPU cache speed while CPU_UNCACHED/CPU_NO_ACCESS pools remain zero-copy.
+    if (!V.is_mali || !(flags & 0x4)) return 0;
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_VK_MALI_CACHED_POOLS"); on = e && *e ? atoi(e) != 0 : V.is_panvk; }
+    return on;
+}
+static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t end, int pflags);
 // DM_VK_ZEROCOPY_MAX_MB=<n>: pools bigger than n MB are copied, not zero-copy, and kept whole (a copied pool takes no hardware buffer, so no chunks). The Legion Y700
 // 2023's gralloc aborts the process (no error returned) allocating a hardware buffer for Unicorn Overlord's 860 MB pool, while its pools up to 250 MB are fine
 static int zc_over(uint64_t size) { static uint64_t m = 1; if (m == 1) { const char *e = getenv("DM_VK_ZEROCOPY_MAX_MB"); m = e && atoi(e) > 0 ? (uint64_t)atoi(e) << 20 : 0; } return m && size > m; }
 void mtl_pool_add(const void *mem, uint64_t size) {
     vk_init();
+    int pflags = g_next_pool_flags; g_next_pool_flags = 0;
     if (!size) return;
-    uint64_t a = (uint64_t)(uintptr_t)mem, c = ((a | size) & 0xfff) || zc_over(size) || !ZC_CHUNK ? size : ZC_CHUNK;
-    for (uint64_t o = 0; o < size; o += c) pool_add_one((const uint8_t *)mem + o, size - o < c ? size - o : c, a, a + size);
+    uint64_t a = (uint64_t)(uintptr_t)mem, c = ((a | size) & 0xfff) || zc_over(size) || mali_skip_zc_for_cached(pflags) || !ZC_CHUNK ? size : ZC_CHUNK;
+    for (uint64_t o = 0; o < size; o += c) pool_add_one((const uint8_t *)mem + o, size - o < c ? size - o : c, a, a + size, pflags);
     if (size > c) VKLOG("memory pool %p +%#llx: %llu chunks of at most %#llx", mem, (unsigned long long)size, (unsigned long long)((size + c - 1) / c), c);
 }
-static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t end) {
+static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t end, int pflags) {
     pthread_rwlock_wrlock(&g_pool_mu);
     if (g_npool == MAXPOOL) { pthread_rwlock_unlock(&g_pool_mu); die("[vk] too many memory pools"); }
     vkpool_t *p = &g_pool[g_npool]; memset(p, 0, sizeof *p);
-    p->lo = (uint64_t)(uintptr_t)mem; p->hi = p->lo + size; p->base = base; p->end = end; { static uint64_t ser; p->serial = ++ser; }
-    int zc = ((uintptr_t)mem & 0xfff) || (size & 0xfff) ? -3 : getenv("DM_VK_NO_ZEROCOPY") ? -4 : zc_over(end - base) ? -5 : pool_zero_copy(p, (uint8_t *)mem, size);
+    p->lo = (uint64_t)(uintptr_t)mem; p->hi = p->lo + size; p->base = base; p->end = end; p->flags = pflags; { static uint64_t ser; p->serial = ++ser; }
+    int zc = ((uintptr_t)mem & 0xfff) || (size & 0xfff) ? -3 : (getenv("DM_VK_NO_ZEROCOPY") && atoi(getenv("DM_VK_NO_ZEROCOPY")) != 0) ? -4 : zc_over(end - base) ? -5 : mali_skip_zc_for_cached(pflags) ? -7 : pool_zero_copy(p, (uint8_t *)mem, size);
     if (zc) {
-        static int said; if (!said++) VKLOG("[RED] memory pool %p +%#llx could not be zero-copy (%d): a GPU copy is refreshed before each submission (slow)", mem, (unsigned long long)size, zc);
+        static int said; if (zc != -7 && !said++) VKLOG("[RED] memory pool %p +%#llx could not be zero-copy (%d): a GPU copy is refreshed before each submission (slow)", mem, (unsigned long long)size, zc);
         const char *e = getenv("DM_VK_POOL_CACHED"); int cached = e && atoi(e);
         VkResult r = VK_ERROR_FEATURE_NOT_PRESENT;
         if (cached && vkFlushMappedMemoryRanges && vkInvalidateMappedMemoryRanges) r = pool_copied_alloc(p, size, 1);
@@ -788,7 +905,7 @@ static void slots_init(void) {
     if (V.props.limits.timestampComputeAndGraphics && vkCreateQueryPool(V.dev, &qi, NULL, &g_tsq)) g_tsq = VK_NULL_HANDLE;
     VkQueryPoolCreateInfo cqi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, NSLOT * CQ};
     if (!g_tsq || vkCreateQueryPool(V.dev, &cqi, NULL, &g_cq)) g_cq = VK_NULL_HANDLE;
-    { const char *e = getenv("DM_VK_PASS_TIMES"); if (e && atoi(e)) { VkQueryPoolCreateInfo pq = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, NSLOT * PASSQ * 2}; if (vkCreateQueryPool(V.dev, &pq, NULL, &g_pq)) g_pq = VK_NULL_HANDLE; } }
+    { const char *e = getenv("DM_VK_PASS_TIMES"); if (e && atoi(e) && V.props.limits.timestampComputeAndGraphics) { VkQueryPoolCreateInfo pq = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, NSLOT * PASSQ * 2}; if (vkCreateQueryPool(V.dev, &pq, NULL, &g_pq)) g_pq = VK_NULL_HANDLE; } }
     for (int i = 0; i < NSLOT; i++) {
         // not TRANSIENT, and reset by command buffer (see slot_recycle)
         VkCommandPoolCreateInfo ci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, V.qf};
@@ -841,7 +958,8 @@ void vk_cmd_split(void) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; st
     vk_cmd_split_(); if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); g_prof_ns[6] += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); } }
 static void vk_cmd_split_(void) {
     vksub_t *s = cur(); if (s->nmain_used == MAIN_CBS || s->nup_used == MAIN_CBS) return;
-    pools_readback_barrier(s->main);
+    // Skip redundant ALL_COMMANDS -> HOST_READ barrier on mid-submission splits (no fence signals until mtl_sub_commit).
+    if (!V.is_mali) pools_readback_barrier(s->main);
     if (vkEndCommandBuffer(s->main) < 0) { s->cb_err = 1; static int n; if (n++ < 3) VKLOG("[RED] a part of a long submission was refused at its end (part %d)", s->nmain_used); }
     // what is recorded so far goes to the GPU now, as a submission of its own (with its uploads first): Adreno refuses a single submission past about
     // 700 draws (NEO's handheld frames: VK_ERROR_OUT_OF_HOST_MEMORY at vkEndCommandBuffer whatever the draws were, and in one command buffer or several)
@@ -1016,10 +1134,22 @@ void mtl_sub_begin(void) {
         mtl_wait(g_fence, ~0ull); if (diag) mem_diag_note(0, t, 0);
         vk_pools_sync(NULL);
     }   // (after the completion thread's copy-back of the last submission, not only its GPU work)
-    if (g_tsq) { vkCmdResetQueryPool(s->main, g_tsq, 2 * (uint32_t)g_cur, 2); vkCmdWriteTimestamp(s->main, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_tsq, 2 * (uint32_t)g_cur); }
-    if (g_cq) vkCmdResetQueryPool(s->main, g_cq, (uint32_t)g_cur * CQ, CQ);
+    int host_qreset = V.has_host_query_reset && V.opt_host_query_reset && vkResetQueryPool != NULL;
+    if (g_tsq) {
+        if (host_qreset) vkResetQueryPool(V.dev, g_tsq, 2 * (uint32_t)g_cur, 2);
+        else vkCmdResetQueryPool(s->main, g_tsq, 2 * (uint32_t)g_cur, 2);
+        vkCmdWriteTimestamp(s->main, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_tsq, 2 * (uint32_t)g_cur);
+    }
+    if (g_cq) {
+        if (host_qreset) vkResetQueryPool(V.dev, g_cq, (uint32_t)g_cur * CQ, CQ);
+        else vkCmdResetQueryPool(s->main, g_cq, (uint32_t)g_cur * CQ, CQ);
+    }
     s->ncq = 0;
-    g_npass[g_cur] = 0; if (pass_times_on()) vkCmdResetQueryPool(s->main, g_pq, (uint32_t)(g_cur * PASSQ * 2), PASSQ * 2);
+    g_npass[g_cur] = 0;
+    if (pass_times_on()) {
+        if (host_qreset) vkResetQueryPool(V.dev, g_pq, (uint32_t)(g_cur * PASSQ * 2), PASSQ * 2);
+        else vkCmdResetQueryPool(s->main, g_pq, (uint32_t)(g_cur * PASSQ * 2), PASSQ * 2);
+    }
     vk_exec_reset();
 }
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) { post((post_op){1, val, mode, v, 0, 0, -1}); }
@@ -1188,9 +1318,11 @@ double vk_gpu_ms_recent(void) {   // the latest finished frame's GPU time among 
 static uint64_t g_sf_frame = ~0ull; static struct { double ms; pass_meta m; } g_sf[PASSQ * 4]; static int g_nsf; static double g_sf_tot;
 static void pass_spike_add(double ms, const pass_meta *m) { g_sf_tot += ms; if (g_nsf < PASSQ * 4) { g_sf[g_nsf].ms = ms; g_sf[g_nsf].m = *m; g_nsf++; } }
 static void pass_spike_flush(void) {
-    static double lim = -1; if (lim < 0) { const char *e = getenv("DM_VK_PASS_SPIKE"); lim = e && atof(e) > 0 ? atof(e) : 25; }
+    static double lim = -1; if (lim < 0) { const char *e = getenv("DM_VK_PASS_SPIKE"); lim = e && atof(e) > 0 ? atof(e) : 80; }
+    static uint64_t last_spike_f;
     double fg = g_sf_frame != ~0ull ? mtl_gpu_ms(g_sf_frame) : -1;   // the frame's submissions end to end: a spike outside the timed passes shows as the difference
-    if (g_sf_frame != ~0ull && (g_sf_tot > lim || fg > lim)) {
+    if (g_sf_frame != ~0ull && (g_sf_tot > lim || fg > lim) && (g_sf_frame - last_spike_f >= 60)) {
+        last_spike_f = g_sf_frame;
         for (int i = 0; i < g_nsf && i < 6; i++) for (int j = i + 1; j < g_nsf; j++) if (g_sf[j].ms > g_sf[i].ms) { __typeof__(g_sf[0]) x = g_sf[i]; g_sf[i] = g_sf[j]; g_sf[j] = x; }
         char b[1200]; int o = snprintf(b, sizeof b, "GPU spike: frame %llu, %.2f ms in %d passes and dispatches (frame GPU %.2f ms, %.2f outside them):", (unsigned long long)g_sf_frame, g_sf_tot, g_nsf, fg, fg - g_sf_tot);
         for (int i = 0; i < g_nsf && i < 6 && o < (int)sizeof b - 100; i++) { const pass_meta *m = &g_sf[i].m;

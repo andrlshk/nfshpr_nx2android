@@ -1,6 +1,6 @@
 #version 450
 // AMD FidelityFX Super Resolution 1.0 - Edge-Adaptive Spatial Upsampling (EASU)
-// Fragment Shader implementation for Vulkan presentation pipeline
+// Genuine 12-tap directional Lanczos-2 fragment shader for Vulkan presentation pipeline
 
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 out_color;
@@ -12,74 +12,123 @@ layout(push_constant) uniform FsrEasuConstants {
     vec4 uv_rect;  // xy = uv offset, zw = uv scale
 } pc;
 
-// Fast RGB to Luminance
-float get_luma(vec3 c) {
-    return dot(c, vec3(0.299, 0.587, 0.114));
+float luma(vec3 c) {
+    return c.g * 0.5 + (c.r + c.b) * 0.25;
 }
 
-// EASU 12-tap Directional Kernel
+void easu_set(inout vec2 dir, inout float len, vec2 pp, bool biS, bool biT, bool biU, bool biV,
+              float lA, float lB, float lC, float lD, float lE) {
+    float w = 0.0;
+    if (biS) w = (1.0 - pp.x) * (1.0 - pp.y);
+    if (biT) w = pp.x * (1.0 - pp.y);
+    if (biU) w = (1.0 - pp.x) * pp.y;
+    if (biV) w = pp.x * pp.y;
+    float dc = lD - lC;
+    float cb = lC - lB;
+    float lenX = max(abs(dc), abs(cb));
+    lenX = lenX > 1e-5 ? (1.0 / lenX) : 0.0;
+    float dirX = lD - lB;
+    dir.x += dirX * w;
+    lenX = clamp(abs(dirX) * lenX, 0.0, 1.0);
+    lenX *= lenX;
+    len += lenX * w;
+    float ec = lE - lC;
+    float ca = lC - lA;
+    float lenY = max(abs(ec), abs(ca));
+    lenY = lenY > 1e-5 ? (1.0 / lenY) : 0.0;
+    float dirY = lE - lA;
+    dir.y += dirY * w;
+    lenY = clamp(abs(dirY) * lenY, 0.0, 1.0);
+    lenY *= lenY;
+    len += lenY * w;
+}
+
+void easu_tap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len, float lob, float clp, vec3 c) {
+    vec2 v;
+    v.x = (off.x * dir.x) + (off.y * dir.y);
+    v.y = (off.x * (-dir.y)) + (off.y * dir.x);
+    v *= len;
+    float d2 = min(dot(v, v), clp);
+    float wB = (2.0 / 5.0) * d2 - 1.0;
+    float wA = lob * d2 - 1.0;
+    wB *= wB;
+    wA *= wA;
+    wB = (25.0 / 16.0) * wB - (25.0 / 16.0 - 1.0);
+    float w = wB * wA;
+    aC += c * w;
+    aW += w;
+}
+
 void main() {
     vec2 suv = pc.uv_rect.xy + uv * pc.uv_rect.zw;
-    vec2 p = suv * pc.src_size.zw - 0.5;
-    vec2 base = floor(p);
-    vec2 f = p - base;
+    vec2 pp = suv * pc.src_size.zw - 0.5;
+    vec2 fp = floor(pp);
+    pp -= fp;
 
-    // 12 taps around pixel
-    // 4 center taps (b, c, f, g)
-    vec2 tc = (base + 0.5) * pc.src_size.xy;
-    vec2 dx = vec2(pc.src_size.x, 0.0);
-    vec2 dy = vec2(0.0, pc.src_size.y);
+    vec2 inv = pc.src_size.xy;
+    vec2 p0 = (fp + 0.5) * inv;
 
-    vec3 c_tl = texture(src_tex, tc).rgb;
-    vec3 c_tr = texture(src_tex, tc + dx).rgb;
-    vec3 c_bl = texture(src_tex, tc + dy).rgb;
-    vec3 c_br = texture(src_tex, tc + dx + dy).rgb;
+    // 12-tap EASU cross footprint:
+    //      b c
+    //    e f g h
+    //    i j k l
+    //      n o
+    vec3 b = texture(src_tex, p0 + vec2( 0.0, -1.0) * inv).rgb;
+    vec3 c = texture(src_tex, p0 + vec2( 1.0, -1.0) * inv).rgb;
+    vec3 e = texture(src_tex, p0 + vec2(-1.0,  0.0) * inv).rgb;
+    vec3 f = texture(src_tex, p0).rgb;
+    vec3 g = texture(src_tex, p0 + vec2( 1.0,  0.0) * inv).rgb;
+    vec3 h = texture(src_tex, p0 + vec2( 2.0,  0.0) * inv).rgb;
+    vec3 i = texture(src_tex, p0 + vec2(-1.0,  1.0) * inv).rgb;
+    vec3 j = texture(src_tex, p0 + vec2( 0.0,  1.0) * inv).rgb;
+    vec3 k = texture(src_tex, p0 + vec2( 1.0,  1.0) * inv).rgb;
+    vec3 l = texture(src_tex, p0 + vec2( 2.0,  1.0) * inv).rgb;
+    vec3 n = texture(src_tex, p0 + vec2( 0.0,  2.0) * inv).rgb;
+    vec3 o = texture(src_tex, p0 + vec2( 1.0,  2.0) * inv).rgb;
 
-    // Cross taps for gradient analysis
-    vec3 c_t  = texture(src_tex, tc - dy).rgb;
-    vec3 c_b  = texture(src_tex, tc + dy * 2.0).rgb;
-    vec3 c_l  = texture(src_tex, tc - dx).rgb;
-    vec3 c_r  = texture(src_tex, tc + dx * 2.0).rgb;
+    float lb = luma(b), lc = luma(c);
+    float le = luma(e), lf = luma(f), lg = luma(g), lh = luma(h);
+    float li = luma(i), lj = luma(j), lk = luma(k), ll = luma(l);
+    float ln = luma(n), lo = luma(o);
 
-    float l_tl = get_luma(c_tl);
-    float l_tr = get_luma(c_tr);
-    float l_bl = get_luma(c_bl);
-    float l_br = get_luma(c_br);
-    float l_t  = get_luma(c_t);
-    float l_b  = get_luma(c_b);
-    float l_l  = get_luma(c_l);
-    float l_r  = get_luma(c_r);
+    vec2 dir = vec2(0.0);
+    float len = 0.0;
+    easu_set(dir, len, pp, true,  false, false, false, lb, le, lf, lg, lj);
+    easu_set(dir, len, pp, false, true,  false, false, lc, lf, lg, lh, lk);
+    easu_set(dir, len, pp, false, false, true,  false, lf, li, lj, lk, ln);
+    easu_set(dir, len, pp, false, false, false, true,  lg, lj, lk, ll, lo);
 
-    // Horizontal & vertical gradients
-    float h_grad = (l_r - l_l) + 2.0 * (l_tr - l_tl) + (l_br - l_bl);
-    float v_grad = (l_b - l_t) + 2.0 * (l_bl - l_tl) + (l_br - l_tr);
+    vec2 dir2 = dir * dir;
+    float dirR = dir2.x + dir2.y;
+    bool zro = dirR < (1.0 / 32768.0);
+    dirR = zro ? 1.0 : inversesqrt(dirR);
+    dir = zro ? vec2(1.0, 0.0) : dir * dirR;
 
-    // Direction vector
-    vec2 dir = vec2(h_grad, v_grad);
-    float len = length(dir);
-    if (len > 0.0001) {
-        dir /= len;
-    } else {
-        dir = vec2(1.0, 0.0);
-    }
+    len = len * 0.5;
+    len *= len;
+    float stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
+    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;
+    float clp = 1.0 / lob;
 
-    // Directional weighting
-    float stretch = clamp(len * 2.0, 1.0, 3.0);
-    vec2 w_dir = vec2(dir.x * stretch, dir.y / stretch);
+    vec3 min4 = min(min(f, g), min(j, k));
+    vec3 max4 = max(max(f, g), max(j, k));
 
-    // Bilinear weights modulated by directional edge detector
-    float w0 = (1.0 - f.x) * (1.0 - f.y);
-    float w1 = f.x * (1.0 - f.y);
-    float w2 = (1.0 - f.x) * f.y;
-    float w3 = f.x * f.y;
+    vec3 aC = vec3(0.0);
+    float aW = 0.0;
+    easu_tap(aC, aW, vec2( 0.0, -1.0) - pp, dir, len2, lob, clp, b);
+    easu_tap(aC, aW, vec2( 1.0, -1.0) - pp, dir, len2, lob, clp, c);
+    easu_tap(aC, aW, vec2(-1.0,  0.0) - pp, dir, len2, lob, clp, e);
+    easu_tap(aC, aW, vec2( 0.0,  0.0) - pp, dir, len2, lob, clp, f);
+    easu_tap(aC, aW, vec2( 1.0,  0.0) - pp, dir, len2, lob, clp, g);
+    easu_tap(aC, aW, vec2( 2.0,  0.0) - pp, dir, len2, lob, clp, h);
+    easu_tap(aC, aW, vec2(-1.0,  1.0) - pp, dir, len2, lob, clp, i);
+    easu_tap(aC, aW, vec2( 0.0,  1.0) - pp, dir, len2, lob, clp, j);
+    easu_tap(aC, aW, vec2( 1.0,  1.0) - pp, dir, len2, lob, clp, k);
+    easu_tap(aC, aW, vec2( 2.0,  1.0) - pp, dir, len2, lob, clp, l);
+    easu_tap(aC, aW, vec2( 0.0,  2.0) - pp, dir, len2, lob, clp, n);
+    easu_tap(aC, aW, vec2( 1.0,  2.0) - pp, dir, len2, lob, clp, o);
 
-    // Edge-adaptive Lanczos-like blend
-    vec3 col = c_tl * w0 + c_tr * w1 + c_bl * w2 + c_br * w3;
-
-    // Min/max clamping to avoid ringing artifacts
-    vec3 min_c = min(min(c_tl, c_tr), min(c_bl, c_br));
-    vec3 max_c = max(max(c_tl, c_tr), max(c_bl, c_br));
-    col = clamp(col, min_c, max_c);
-
+    vec3 col = clamp(aC / max(aW, 1e-5), min4, max4);
     out_color = vec4(col, 1.0);
 }

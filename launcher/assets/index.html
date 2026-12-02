@@ -878,6 +878,23 @@
                 autoGas: 'Автогаз',
                 vibration: 'Вибрация',
                 resolution: 'Разрешение',
+                renderScale: 'Масштаб рендера',
+                shadowScale: 'Разрешение теней',
+                texQuality: 'Качество текстур',
+                reflQuality: 'Отражения машин',
+                mirrorQuality: 'Зеркало заднего вида',
+                reflHigh: 'Выс.',
+                reflMed: '½ кадр',
+                reflLow: '128px',
+                mirrorLow: '⅓ кадр',
+                vkUbwc: 'Сжатие буферов (AFBC)',
+                vkCbDraws: 'Параллельная очередь GPU',
+                vkPassTimes: 'Профилировщик GPU (лог)',
+                logBtn: 'Лог',
+                gpuMemMode: 'Память GPU (PanVK)',
+                gpuMemSmart: 'Смарт',
+                gpuMemZc: 'Zero-Copy',
+                gpuMemCached: 'Кэш CPU',
                 fsrSharpness: 'Резкость FSR',
                 fpsLimit: 'Ограничение FPS',
                 shadows: 'Динамические тени',
@@ -887,6 +904,12 @@
                 drawDistance: 'Детализация мира',
                 vulkanDriver: 'Рендер Vulkan',
                 system: 'Системный',
+                panvkLinear: 'PanVK: линейные буферы окна',
+                panvkJm: 'PanVK: драйвер с патчем JM',
+                panvkDeferClears: 'PanVK: отложенная очистка буферов',
+                panvkHostQueryReset: 'PanVK: сброс запросов на CPU',
+                vkNativeR32f: 'Vulkan: нативные буферы R32F',
+                vkAsyncPipe: 'Vulkan: фоновая подготовка конвейеров',
                 shaderCache: 'Кэш шейдеров',
                 presetRace: 'Гонка',
                 presetMenu: 'Меню / Гараж',
@@ -946,6 +969,23 @@
                 autoGas: 'Auto-Accelerate',
                 vibration: 'Vibration',
                 resolution: 'Resolution',
+                renderScale: 'Render Scale',
+                shadowScale: 'Shadow Scale',
+                texQuality: 'Texture Quality',
+                reflQuality: 'Car Reflections',
+                mirrorQuality: 'Rearview Mirror',
+                reflHigh: 'High',
+                reflMed: '½ Rate',
+                reflLow: '128px',
+                mirrorLow: '⅓ Rate',
+                vkUbwc: 'AFBC Compression',
+                vkCbDraws: 'Parallel GPU Split',
+                vkPassTimes: 'GPU Pass Profiler',
+                logBtn: 'Log',
+                gpuMemMode: 'GPU Memory (PanVK)',
+                gpuMemSmart: 'Smart',
+                gpuMemZc: 'Zero-Copy',
+                gpuMemCached: 'CPU Cached',
                 fsrSharpness: 'FSR Sharpness',
                 fpsLimit: 'FPS Limit',
                 shadows: 'Dynamic Shadows',
@@ -955,6 +995,12 @@
                 drawDistance: 'World Detail',
                 vulkanDriver: 'Vulkan Driver',
                 system: 'System',
+                panvkLinear: 'PanVK: Linear Window Buffers',
+                panvkJm: 'PanVK: JM-Patched Driver',
+                panvkDeferClears: 'PanVK: Defer Offscreen Clears',
+                panvkHostQueryReset: 'PanVK: Host Query Reset',
+                vkNativeR32f: 'Vulkan: Native R32F Targets',
+                vkAsyncPipe: 'Vulkan: Background Pipeline Warmup',
                 shaderCache: 'Shader Cache',
                 presetRace: 'Race',
                 presetMenu: 'Menu / Garage',
@@ -1007,6 +1053,7 @@
         // =========================================================================
         const state = {
             lang: 'ru',              // 'ru' | 'en'
+            inGame: false,           // true when opened from in-game MENU overlay
             viewMode: 'single',      // 'single' | 'collage'
             currentScreen: 'main',   // 'main' | 'controls' | 'graphics' | 'hud'
             customBgUrl: 'bg.png',
@@ -1032,11 +1079,30 @@
             graphics: {
                 gmem: true,             // true = TU_DEBUG=startup,nocb (Adreno), false = TU_DEBUG=startup,nocb,sysmem (MTK)
                 resolution: '720p',     // '540p' | '720p' | '1080p'
+                renderScale: '1.0',     // '0.6' | '0.75' | '0.85' | '1.0'
+                fsr: 'on',              // 'off' | 'on' (AMD FSR 1.0 EASU + RCAS)
+                fsrSharpness: 80,       // 0..100
+                shadowScale: '1.0',     // '0.5' | '0.75' | '1.0'
+                texQuality: 'high',     // 'high' (0) | 'med' (1.0) | 'low' (2.0)
+                reflQuality: 'high',    // 'high' | 'med' | 'low' | 'off'
+                mirrorQuality: 'high',  // 'high' (0) | 'med' (1) | 'low' (2) | 'off' (99)
+                vkUbwc: false,          // DM_VK_UBWC=3 (optional AFBC compression)
+                vkCbDraws: true,        // DM_VK_CB_DRAWS=256 + DM_VK_SUBMIT_SPLIT=1 + DM_VK_BAR_KEEP=1
+                vkFp16: false,          // disabled (caused HDR NaN flicker on Mali)
+                vkPassTimes: false,     // DM_VK_PASS_TIMES=1 (per-pass GPU profiler in log.txt)
+                gpuMemMode: 'smart',    // 'smart' | 'zerocopy' | 'cached'
                 fpsLimit: '60',         // '30' | '60' | 'unlimited'
                 anisotropic: '4x',      // 'off' | '2x' | '4x' | '8x' | '16x'
-                vulkanDriver: 'turnip', // 'turnip' | 'system'
+                vulkanDriver: 'turnip', // 'turnip' | 'panvk' | 'system'
                 shaderCache: true,
-                dmVkNocull: true
+                dmVkNocull: false,
+                panvkLinear: true,
+                panvkJm: true,
+                panvkDeferClears: true,
+                panvkHostQueryReset: true,
+                vkNativeR32f: true,
+                vkAsyncPipe: true,
+                dimensityRev: 5
             }
         };
 
@@ -1053,8 +1119,8 @@
             };
             const inputLabel = c.device === 'gamepad' ? t('gamepad') : (steerLabels[c.steering] || t('buttons'));
             const fpsLabel = g.fpsLimit === 'unlimited' ? '120 FPS' : `${g.fpsLimit} FPS`;
-            const gmemLabel = g.gmem ? 'GMEM' : 'Sysmem';
-            const drvLabel = g.vulkanDriver === 'turnip' ? 'Turnip' : 'System VK';
+            const gmemLabel = g.vulkanDriver === 'panvk' ? 'PanVK 1.4.363' : (g.gmem ? 'GMEM' : 'Sysmem');
+            const drvLabel = g.vulkanDriver === 'turnip' ? 'Turnip' : (g.vulkanDriver === 'panvk' ? 'PanVK' : 'System VK');
             return `${g.resolution} • ${fpsLabel} • ${gmemLabel} • ${drvLabel} • ${inputLabel}`;
         }
 
@@ -1090,21 +1156,67 @@
                                 ${state.lang === 'ru' ? 'RU / EN' : 'EN / RU'}
                             </button>
 
-                            <button type="button" onclick="navigateTo('main')"
-                                class="hp-tap-target px-3.5 py-1.5 bg-white/10 hover:bg-[#e63917] border border-white/25 rounded text-[11px] font-extrabold uppercase tracking-wider text-white cursor-pointer">
-                                ${t('toMain')}
-                            </button>
+                            ${state.inGame ? `
+                                <button type="button" onclick="downloadDiagnosticLog()"
+                                    class="hp-tap-target px-2.5 py-1.5 bg-[#0072e5]/80 hover:bg-[#1985ff] border border-sky-300/40 rounded text-[11px] font-extrabold uppercase tracking-wider text-white cursor-pointer">
+                                    📋 ${t('logBtn')}
+                                </button>
+                                <button type="button" onclick="startGameLaunch()"
+                                    class="hp-tap-target px-3 py-1.5 bg-amber-600/80 hover:bg-amber-500 border border-amber-300/40 rounded text-[11px] font-extrabold uppercase tracking-wider text-white cursor-pointer">
+                                    ${state.lang === 'ru' ? '↻ Перезапуск' : '↻ Restart'}
+                                </button>
+                                <button type="button" onclick="returnToRunningGame()"
+                                    class="hp-tap-target px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 border border-emerald-300/50 rounded text-[11px] font-extrabold uppercase tracking-wider text-white cursor-pointer">
+                                    ${state.lang === 'ru' ? '↩ В игру' : '↩ Resume'}
+                                </button>
+                            ` : `
+                                <button type="button" onclick="navigateTo('main')"
+                                    class="hp-tap-target px-3.5 py-1.5 bg-white/10 hover:bg-[#e63917] border border-white/25 rounded text-[11px] font-extrabold uppercase tracking-wider text-white cursor-pointer">
+                                    ${t('toMain')}
+                                </button>
+                            `}
                         </div>
                     </div>
+                    ${(state.inGame || activeTab === 'graphics') ? `
+                        <div class="px-2.5 py-1 rounded bg-white/5 border border-white/10 text-[10px] text-slate-300 flex flex-wrap items-center justify-between gap-2">
+                            <span>${state.inGame
+                                ? (state.lang === 'ru' ? 'Пауза • Логи сохраняются в Games/NFSHPR/logs/' : 'Paused • Logs saved to Games/NFSHPR/logs/')
+                                : (state.lang === 'ru' ? 'Логи автосохраняются в /sdcard/Games/NFSHPR/logs/' : 'Logs auto-saved to /sdcard/Games/NFSHPR/logs/')}</span>
+                            <span class="flex items-center gap-2 font-mono text-[10px]">
+                                <span class="text-orange-300">🚀 FPS</span>
+                                ${state.inGame ? `
+                                    <span class="text-emerald-300">⚡ ${state.lang === 'ru' ? 'Сразу' : 'Live'}</span>
+                                    <span class="text-amber-300">↻ ${state.lang === 'ru' ? 'Рестарт' : 'Restart'}</span>
+                                    <span class="text-slate-400">🔒 ${state.lang === 'ru' ? 'До запуска' : 'Locked'}</span>
+                                ` : ''}
+                            </span>
+                        </div>
+                    ` : ''}
                     <div class="scpd-lightbar"></div>
                 </div>
             `;
         }
 
-        function renderSettingRow(label, controlHtml) {
+        function renderSettingRow(label, controlHtml, mode = 'normal', fpsBoost = false) {
+            // Compact emoji markers only (no wide text pills so full setting names stay readable)
+            const m = mode === true ? 'locked' : (mode || 'normal');
+            const locked = m === 'locked';
+            let icons = '';
+            if (fpsBoost) {
+                icons += `<span class="ml-1 text-[11px] shrink-0" title="FPS">🚀</span>`;
+            }
+            if (state.inGame) {
+                if (m === 'live') {
+                    icons += `<span class="ml-1 text-[11px] text-emerald-300 shrink-0" title="${state.lang === 'ru' ? 'Применяется сразу' : 'Applies live'}">⚡</span>`;
+                } else if (m === 'restart') {
+                    icons += `<span class="ml-1 text-[11px] text-amber-300 shrink-0" title="${state.lang === 'ru' ? 'Нужен перезапуск' : 'Needs restart'}">↻</span>`;
+                } else if (locked) {
+                    icons += `<span class="ml-1 text-[11px] text-slate-400 shrink-0" title="${state.lang === 'ru' ? 'Только до запуска' : 'Before launch only'}">🔒</span>`;
+                }
+            }
             return `
-                <div class="hp-glass-row px-3 py-1.5 flex items-center justify-between gap-2 min-h-[38px]">
-                    <span class="text-xs font-bold text-slate-100 truncate">${label}</span>
+                <div class="hp-glass-row px-3 py-1.5 flex items-center justify-between gap-2 min-h-[38px] ${locked ? 'opacity-45 pointer-events-none select-none' : ''}">
+                    <span class="text-xs font-bold text-slate-100 flex items-center min-w-0"><span class="truncate">${label}</span>${icons}</span>
                     <div class="flex-shrink-0">${controlHtml}</div>
                 </div>
             `;
@@ -1164,7 +1276,7 @@
                                     </div>
                                 </div>
                                 <div class="font-mono text-[11px] text-slate-200 bg-black/45 border border-white/10 rounded px-3 py-2">
-                                    ${getTelemetrySummary()} • ${state.graphics.vulkanDriver === 'turnip' ? 'Turnip' : t('system')}
+                                    ${getTelemetrySummary()} • ${state.graphics.vulkanDriver === 'turnip' ? 'Turnip' : (state.graphics.vulkanDriver === 'panvk' ? 'PanVK 1.4.363' : t('system'))}
                                 </div>
                             </div>
                         </div>
@@ -1375,25 +1487,64 @@
                         <div class="hp-glass-panel ${animClass} flex-1 min-h-0 p-3.5 sm:p-4 flex flex-col justify-between gap-2.5 overflow-hidden">
                             ${renderSettingsHeader('graphics')}
 
-                            <div class="flex-1 min-h-0 overflow-y-auto hp-scroll grid grid-cols-1 md:grid-cols-2 gap-x-3 gap-y-2 content-center">
+                            <div class="flex-1 min-h-0 overflow-y-auto hp-scroll grid grid-cols-1 md:grid-cols-2 gap-x-3 gap-y-2 content-start items-start">
                                 <!-- Левая колонка -->
                                 <div class="flex flex-col gap-2">
-                                    ${renderSettingRow(gmemLabel, renderAngledSelector([
-                                        { id: 'on',  label: gmemOnLabel },
-                                        { id: 'off', label: gmemOffLabel }
-                                    ], g.gmem ? 'on' : 'off', 'setGfxGmem', 'racer'))}
-
                                     ${renderSettingRow(t('resolution'), renderAngledSelector([
                                         { id: '540p',  label: '540p' },
                                         { id: '720p',  label: '720p' },
                                         { id: '1080p', label: '1080p' }
-                                    ], g.resolution, 'setGfxResolution', 'scpd'))}
+                                    ], g.resolution, 'setGfxResolution', 'scpd'), 'restart', true)}
 
-                                    ${renderSettingRow(t('fpsLimit'), renderAngledSelector([
-                                        { id: '30',        label: '30' },
-                                        { id: '60',        label: '60' },
-                                        { id: 'unlimited', label: '120' }
-                                    ], g.fpsLimit, 'setGfxFps', 'racer'))}
+                                    ${renderSettingRow(t('renderScale'), renderAngledSelector([
+                                        { id: '0.6',  label: '60%' },
+                                        { id: '0.75', label: '75%' },
+                                        { id: '0.85', label: '85%' },
+                                        { id: '1.0',  label: '100%' }
+                                    ], g.renderScale || '1.0', 'setGfxRenderScale', 'racer'), 'restart', true)}
+
+                                    ${renderSettingRow('AMD FSR 1.0', renderAngledSelector([
+                                        { id: 'on',  label: t('on') },
+                                        { id: 'off', label: t('off') }
+                                    ], g.fsr === 'off' ? 'off' : 'on', 'setGfxFsr', 'scpd'), 'live')}
+
+                                    ${g.fsr !== 'off' ? renderSettingRow(t('fsrSharpness'), `
+                                        <div class="flex items-center gap-2.5">
+                                            <div class="w-24 sm:w-28">
+                                                <input type="range" min="0" max="100" value="${typeof g.fsrSharpness === 'number' ? g.fsrSharpness : 80}"
+                                                    oninput="updateSliderLive('fsrSharpness', this.value)"
+                                                    onchange="renderApp()"
+                                                    class="hp-slider">
+                                            </div>
+                                            <span data-val-fsrSharpness class="font-mono text-xs font-bold text-[#66b5ff] w-10 text-right">${((typeof g.fsrSharpness === 'number' ? g.fsrSharpness : 80) / 100).toFixed(1)}</span>
+                                        </div>
+                                    `, 'live') : ''}
+
+                                    ${renderSettingRow(t('texQuality'), renderAngledSelector([
+                                        { id: 'high', label: t('high') },
+                                        { id: 'med',  label: t('medium') },
+                                        { id: 'low',  label: t('low') }
+                                    ], g.texQuality || 'high', 'setGfxTexQuality', 'scpd'), 'live', true)}
+
+                                    ${renderSettingRow(t('mirrorQuality'), renderAngledSelector([
+                                        { id: 'high', label: '60Hz' },
+                                        { id: 'med',  label: t('reflMed') },
+                                        { id: 'low',  label: t('mirrorLow') },
+                                        { id: 'off',  label: t('off') }
+                                    ], g.mirrorQuality || 'high', 'setGfxMirrorQuality', 'scpd'), 'live', true)}
+
+                                    ${renderSettingRow(t('reflQuality'), renderAngledSelector([
+                                        { id: 'high', label: t('reflHigh') },
+                                        { id: 'med',  label: t('reflMed') },
+                                        { id: 'low',  label: t('reflLow') },
+                                        { id: 'off',  label: t('off') }
+                                    ], g.reflQuality || 'high', 'setGfxReflQuality', 'racer'), 'live', true)}
+
+                                    ${renderSettingRow(t('shadowScale'), renderAngledSelector([
+                                        { id: '0.5',  label: '50%' },
+                                        { id: '0.75', label: '75%' },
+                                        { id: '1.0',  label: '100%' }
+                                    ], g.shadowScale || '1.0', 'setGfxShadowScale', 'scpd'), 'restart', true)}
 
                                     ${renderSettingRow(t('aniso'), renderAngledSelector([
                                         { id: 'off', label: t('off') },
@@ -1401,29 +1552,94 @@
                                         { id: '4x',  label: '4x' },
                                         { id: '8x',  label: '8x' },
                                         { id: '16x', label: '16x' }
-                                    ], g.anisotropic, 'setGfxAniso', 'scpd'))}
+                                    ], g.anisotropic, 'setGfxAniso', 'scpd'), 'live')}
+
+                                    ${renderSettingRow(t('fpsLimit'), renderAngledSelector([
+                                        { id: '30',        label: '30' },
+                                        { id: '60',        label: '60' },
+                                        { id: 'unlimited', label: '120' }
+                                    ], g.fpsLimit, 'setGfxFps', 'racer'), 'live')}
+
+                                    ${renderSettingRow(gmemLabel, renderAngledSelector([
+                                        { id: 'on',  label: gmemOnLabel },
+                                        { id: 'off', label: gmemOffLabel }
+                                    ], g.gmem ? 'on' : 'off', 'setGfxGmem', 'racer'), state.inGame)}
                                 </div>
 
                                 <!-- Правая колонка -->
                                 <div class="flex flex-col gap-2">
                                     <div class="px-3 py-1.5 rounded bg-white/5 border border-white/10 text-[11px] text-slate-300 flex items-center justify-between gap-2">
                                         <span class="truncate" title="Auto-detected Hardware">${(window.__hwInfo && (window.__hwInfo.socModel || window.__hwInfo.gpuRenderer)) ? ((window.__hwInfo.socModel || 'CPU') + ' • ' + (window.__hwInfo.gpuRenderer || 'GPU')) : 'Snapdragon / MTK Auto'}</span>
-                                        <span class="shrink-0 font-bold text-cyan-300">${(window.__hwInfo && window.__hwInfo.gpuProfile === 'mali_mtk') ? 'MTK/Mali' : (g.vulkanDriver === 'turnip' ? 'Adreno Turnip' : 'System VK')}</span>
+                                        <span class="shrink-0 font-bold text-cyan-300">${g.vulkanDriver === 'panvk' ? 'MTK PanVK 1.4.363' : ((window.__hwInfo && window.__hwInfo.gpuProfile === 'mali_mtk') ? 'MTK/Mali' : (g.vulkanDriver === 'turnip' ? 'Adreno Turnip' : 'System VK'))}</span>
                                     </div>
                                     ${renderSettingRow(t('vulkanDriver'), renderAngledSelector([
+                                        { id: 'panvk',  label: 'PanVK' },
                                         { id: 'turnip', label: 'Turnip' },
                                         { id: 'system', label: t('system') }
-                                    ], g.vulkanDriver, 'setGfxVulkan', 'racer'))}
+                                    ], g.vulkanDriver, 'setGfxVulkan', 'racer'), state.inGame)}
+
+                                    ${renderSettingRow(t('vkUbwc'), renderAngledSelector([
+                                        { id: 'on',  label: t('on') },
+                                        { id: 'off', label: t('off') }
+                                    ], g.vkUbwc ? 'on' : 'off', 'setGfxVkUbwc', 'racer'), 'restart')}
+
+                                    ${renderSettingRow(t('vkCbDraws'), renderAngledSelector([
+                                        { id: 'on',  label: t('on') },
+                                        { id: 'off', label: t('off') }
+                                    ], g.vkCbDraws !== false ? 'on' : 'off', 'setGfxVkCbDraws', 'scpd'), 'live')}
+
+                                    ${renderSettingRow(t('vkPassTimes'), renderAngledSelector([
+                                        { id: 'on',  label: t('on') },
+                                        { id: 'off', label: t('off') }
+                                    ], g.vkPassTimes ? 'on' : 'off', 'setGfxVkPassTimes', 'scpd'), 'restart')}
 
                                     ${renderSettingRow(t('shaderCache'), renderAngledSelector([
                                         { id: 'on',  label: t('on') },
                                         { id: 'off', label: t('off') }
-                                    ], g.shaderCache ? 'on' : 'off', 'setGfxShaderCache', 'scpd'))}
+                                    ], g.shaderCache ? 'on' : 'off', 'setGfxShaderCache', 'scpd'), state.inGame)}
 
                                     ${renderSettingRow('DM_VK_NOCULL', renderAngledSelector([
                                         { id: 'on',  label: t('on') },
                                         { id: 'off', label: t('off') }
-                                    ], g.dmVkNocull ? 'on' : 'off', 'setGfxDmVkNocull', 'racer'))}
+                                    ], g.dmVkNocull ? 'on' : 'off', 'setGfxDmVkNocull', 'racer'), 'live')}
+
+                                    ${renderSettingRow(t('vkNativeR32f'), renderAngledSelector([
+                                        { id: 'on',  label: t('on') },
+                                        { id: 'off', label: t('off') }
+                                    ], g.vkNativeR32f !== false ? 'on' : 'off', 'setGfxVkNativeR32f', 'scpd'), state.inGame)}
+
+                                    ${renderSettingRow(t('vkAsyncPipe'), renderAngledSelector([
+                                        { id: 'on',  label: t('on') },
+                                        { id: 'off', label: t('off') }
+                                    ], g.vkAsyncPipe !== false ? 'on' : 'off', 'setGfxVkAsyncPipe', 'racer'), 'live')}
+
+                                    ${(g.vulkanDriver === 'panvk' || (window.__hwInfo && window.__hwInfo.gpuProfile === 'mali_mtk')) ? `
+                                        ${renderSettingRow(t('gpuMemMode'), renderAngledSelector([
+                                            { id: 'smart',    label: t('gpuMemSmart') },
+                                            { id: 'zerocopy', label: t('gpuMemZc') },
+                                            { id: 'cached',   label: t('gpuMemCached') }
+                                        ], g.gpuMemMode || 'smart', 'setGfxGpuMemMode', 'scpd'), state.inGame)}
+
+                                        ${renderSettingRow(t('panvkLinear'), renderAngledSelector([
+                                            { id: 'on',  label: t('on') },
+                                            { id: 'off', label: t('off') }
+                                        ], g.panvkLinear !== false ? 'on' : 'off', 'setGfxPanvkLinear', 'scpd'), state.inGame)}
+
+                                        ${renderSettingRow(t('panvkJm'), renderAngledSelector([
+                                            { id: 'on',  label: t('on') },
+                                            { id: 'off', label: t('off') }
+                                        ], g.panvkJm !== false ? 'on' : 'off', 'setGfxPanvkJm', 'racer'), state.inGame)}
+
+                                        ${renderSettingRow(t('panvkDeferClears'), renderAngledSelector([
+                                            { id: 'on',  label: t('on') },
+                                            { id: 'off', label: t('off') }
+                                        ], g.panvkDeferClears !== false ? 'on' : 'off', 'setGfxPanvkDeferClears', 'scpd'), state.inGame)}
+
+                                        ${renderSettingRow(t('panvkHostQueryReset'), renderAngledSelector([
+                                            { id: 'on',  label: t('on') },
+                                            { id: 'off', label: t('off') }
+                                        ], g.panvkHostQueryReset !== false ? 'on' : 'off', 'setGfxPanvkHostQueryReset', 'racer'), state.inGame)}
+                                    ` : ''}
                                 </div>
                             </div>
                         </div>
@@ -1667,8 +1883,8 @@
 
             return `[${ts}] [INFO]  nx2android Launcher — Need for Speed: Hot Pursuit Remastered
 [${ts}] [SYS]   Platform=Android_ARM64 | Aspect=20:9_Landscape | Wallpaper=${state.customBgUrl ? 'Custom_User_Image' : 'Default_Steel_Dusk'}
-[${ts}] [ENV]   DM_VK_NOCULL=${g.dmVkNocull ? '1' : '0'} | VK_ICD_FILENAMES=${g.vulkanDriver === 'turnip' ? 'turnip_icd.aarch64.json' : 'system_vulkan'}
-[${ts}] [VK]    Vulkan=1.3 | Driver=${g.vulkanDriver === 'turnip' ? 'Turnip_Adreno' : 'System_Vulkan'} | ShaderCache=${g.shaderCache ? 'On' : 'Off'}
+[${ts}] [ENV]   DM_VK_NOCULL=${g.dmVkNocull ? '1' : '0'} | VK_DRIVER=${g.vulkanDriver === 'turnip' ? 'libvulkan.purple.so' : (g.vulkanDriver === 'panvk' ? (g.panvkJm !== false ? 'libvulkan_panfrost_jm.so' : 'libvulkan_panfrost.so') : 'system_vulkan')}
+[${ts}] [VK]    Vulkan=${g.vulkanDriver === 'panvk' ? '1.4.363' : '1.3'} | Driver=${g.vulkanDriver === 'turnip' ? 'Turnip_Adreno' : (g.vulkanDriver === 'panvk' ? 'PanVK_Mali_r10' : 'System_Vulkan')} | ShaderCache=${g.shaderCache ? 'On' : 'Off'}
 [${ts}] [GFX]   Resolution=${g.resolution} | AMD_FSR_1.0=${g.fsr} | FSR_Sharpness=${(g.fsrSharpness / 100).toFixed(1)} | FPS_Limit=${g.fpsLimit}
 [${ts}] [GFX]   DynamicShadows=${g.shadows} | Anisotropic=${g.anisotropic} | AntiAliasing=${g.aa} | Reflections=${g.reflections} | WorldDetail=${g.drawDistance}
 [${ts}] [INPUT] Device=${c.device} | Steering=${c.steering} | Deadzone=${c.deadzone}% | Sensitivity=${c.sensitivity}% | AutoGas=${c.autoGas ? 'On' : 'Off'} | Vibration=${c.vibration ? 'On' : 'Off'}
@@ -1712,20 +1928,72 @@
                 'DM_ROMFS=/sdcard/Games/NFSHPR/RomFS',
             ];
             const hw = window.__hwInfo || {};
-            const isMali = (hw.gpuProfile === 'mali_mtk') || (g.vulkanDriver === 'system' && !g.gmem);
+            const isPanvk = g.vulkanDriver === 'panvk';
+            const isMali = isPanvk || (hw.gpuProfile === 'mali_mtk') || (g.vulkanDriver === 'system' && !g.gmem);
+            const panvkLinear = g.panvkLinear !== false;
+            const panvkJm = g.panvkJm !== false;
+            const panvkDeferClears = g.panvkDeferClears !== false;
+            const panvkHostQueryReset = g.panvkHostQueryReset !== false;
+            const vkNativeR32f = g.vkNativeR32f !== false;
+            const vkAsyncPipe = g.vkAsyncPipe !== false;
+            const vkUbwc = !!g.vkUbwc;
+            const vkCbDraws = g.vkCbDraws !== false;
+            const vkPassTimes = !!g.vkPassTimes;
+            const texLodMap = { 'high': '0.0', 'med': '1.0', 'low': '2.0' };
+            const texLodBias = texLodMap[g.texQuality] || '0.0';
+            const reflScale = (g.reflQuality === 'low' || g.reflQuality === 'off') ? '0.5' : '1.0';
+            const reflSkipMap = { 'high': '0', 'med': '1', 'low': '2', 'off': '99' };
+            const reflSkip = reflSkipMap[g.reflQuality] || '0';
+            const mirrorSkip = reflSkipMap[g.mirrorQuality] || '0';
+            const resScale = g.renderScale || '1.0';
+            const shadowScale = g.shadowScale || '1.0';
+            const gpuMemMode = g.gpuMemMode || 'smart';
+
             if (g.vulkanDriver === 'turnip') {
                 lines.push('DM_VK_DRIVER=libvulkan.purple.so');
-            }
-            lines.push(g.gmem ? 'TU_DEBUG=startup,nocb' : 'TU_DEBUG=startup,nocb,sysmem');
-            if (g.vulkanDriver === 'turnip') {
+                lines.push(g.gmem ? 'TU_DEBUG=startup,nocb' : 'TU_DEBUG=startup,nocb,sysmem');
                 lines.push(
                     'DM_VK_RP=1',
                     'DM_VK_LRZ_TOUCH=0',
                     'DM_VK_FDZ=0',
                     'DM_VK_FLIP_FRONT=1',
-                    'DM_VK_UBWC=3',
+                    'DM_VK_UBWC=' + (g.vkUbwc !== false ? '3' : '0'),
                     'DM_VK_SETSPLIT=1',
-                    'DM_VK_PRESENT=mailbox'
+                    'DM_VK_PRESENT=mailbox',
+                    'DM_VK_RES_SCALE=' + resScale,
+                    'DM_VK_SHADOW_SCALE=' + shadowScale,
+                    'DM_GPU_TURBO=1',
+                    'DM_VK_ASYNC_PIPE=' + (vkAsyncPipe ? '1' : '0')
+                );
+            } else if (isPanvk) {
+                lines.push(
+                    'DM_VK_DRIVER=' + (panvkJm ? 'libvulkan_panfrost_jm.so' : 'libvulkan_panfrost.so'),
+                    'DM_PANVK_JM=' + (panvkJm ? '1' : '0'),
+                    'DM_PANVK_LINEAR=' + (panvkLinear ? '1' : '0'),
+                    'MESA_GRALLOC_LINEAR=' + (panvkLinear ? '1' : '0'),
+                    'PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1',
+                    'PANVK_KBASE_DVFS=auto',
+                    'DM_PANVK_BATCH_QUERIES=1',
+                    'R10_PANVK_DEFER_OCCLUSION=1',
+                    'DM_PANVK_DEFER_CLEARS=' + (panvkDeferClears ? '1' : '0'),
+                    'DM_PANVK_HOST_QUERY_RESET=' + (panvkHostQueryReset ? '1' : '0'),
+                    'DM_VK_RP=1',
+                    'DM_VK_LRZ_TOUCH=0',
+                    'DM_VK_FDZ=0',
+                    'DM_VK_FLIP_FRONT=1',
+                    'DM_VK_UBWC=' + (vkUbwc ? '3' : '0'),
+                    'DM_VK_SETSPLIT=1',
+                    'DM_VK_PRETRANSFORM=1',
+                    'DM_VK_BAR_KEEP=1',
+                    'DM_VK_PRESENT=mailbox',
+                    'DM_VK_RES_SCALE=' + resScale,
+                    'DM_VK_SHADOW_SCALE=' + shadowScale,
+                    'DM_VK_MALI_CACHED_POOLS=' + (gpuMemMode === 'zerocopy' ? '0' : '1'),
+                    'DM_VK_NO_ZEROCOPY=' + (gpuMemMode === 'cached' ? '1' : '0'),
+                    'DM_VK_POOL_CACHED=1',
+                    'DM_VK_POOL_READBACK_RANGES=1',
+                    'DM_GPU_TURBO=0',
+                    'DM_VK_ASYNC_PIPE=' + (vkAsyncPipe ? '1' : '0')
                 );
             } else if (!isMali) {
                 lines.push(
@@ -1733,17 +2001,42 @@
                     'DM_VK_LRZ_TOUCH=0',
                     'DM_VK_FDZ=0',
                     'DM_VK_FLIP_FRONT=1',
+                    'DM_VK_UBWC=' + (vkUbwc ? '3' : '0'),
                     'DM_VK_SETSPLIT=1',
-                    'DM_VK_PRESENT=mailbox'
+                    'DM_VK_PRESENT=mailbox',
+                    'DM_VK_RES_SCALE=' + resScale,
+                    'DM_VK_SHADOW_SCALE=' + shadowScale,
+                    'DM_GPU_TURBO=1',
+                    'DM_VK_ASYNC_PIPE=' + (vkAsyncPipe ? '1' : '0')
                 );
             } else {
-                lines.push('DM_VK_PRESENT=fifo');
+                lines.push(
+                    'DM_PANVK_DEFER_CLEARS=' + (panvkDeferClears ? '1' : '0'),
+                    'DM_PANVK_HOST_QUERY_RESET=' + (panvkHostQueryReset ? '1' : '0'),
+                    'DM_VK_RP=1',
+                    'DM_VK_LRZ_TOUCH=0',
+                    'DM_VK_FDZ=0',
+                    'DM_VK_FLIP_FRONT=1',
+                    'DM_VK_UBWC=' + (vkUbwc ? '3' : '0'),
+                    'DM_VK_SETSPLIT=1',
+                    'DM_VK_BAR_KEEP=1',
+                    'DM_VK_PRESENT=mailbox',
+                    'DM_VK_RES_SCALE=' + resScale,
+                    'DM_VK_SHADOW_SCALE=' + shadowScale,
+                    'DM_VK_MALI_CACHED_POOLS=' + (gpuMemMode === 'zerocopy' ? '0' : '1'),
+                    'DM_VK_NO_ZEROCOPY=' + (gpuMemMode === 'cached' ? '1' : '0'),
+                    'DM_VK_POOL_CACHED=1',
+                    'DM_VK_POOL_READBACK_RANGES=1',
+                    'DM_GPU_TURBO=0',
+                    'DM_VK_ASYNC_PIPE=' + (vkAsyncPipe ? '1' : '0')
+                );
             }
             lines.push(
+                'DM_VK_NATIVE_R32F=' + (vkNativeR32f ? '1' : '0'),
                 'DM_NVN_ASYNC=1',
                 'DM_NVN_ACQ_REPLAYED=0',
+                'DM_PIN_MAIN=0',
                 'DM_PIN_REPLAY=big',
-                'DM_GPU_TURBO=1',
                 'DM_ADAPTIVE_FPS=0',
                 'DM_FPS_PIN=' + fpsPin,
                 'DM_VK_FIT=fill',
@@ -1752,23 +2045,31 @@
             );
             if (g.resolution === '540p') {
                 lines.push('DM_RES=540p');
+            } else if (g.resolution === '1080p') {
+                lines.push('DM_RES=1080p');
             } else {
                 lines.push('DM_RES=720p');
             }
             if (!g.shaderCache) {
                 lines.push('DM_VK_NOPCACHE=1');
+                lines.push('DM_VK_NOPREWARM=1');
             }
             lines.push(
                 'DM_VK_NOCULL=' + (g.dmVkNocull ? '1' : '0'),
                 'DM_VK_MT_REPLAY=0',
-                'DM_VK_CB_DRAWS=0',
-                'DM_VK_SUBMIT_SPLIT=0',
-                'DM_VK_ASYNC_PIPE=0',
+                'DM_VK_CB_DRAWS=' + (vkCbDraws ? '256' : '0'),
+                'DM_VK_SUBMIT_SPLIT=' + (vkCbDraws ? '1' : '0'),
                 'DM_VK_PACE=0',
-                'DM_WINDOW_FPS=120',
-                'DM_VK_PASS_TIMES=0',
+                'DM_WINDOW_FPS=' + fpsPin,
+                'DM_VK_PASS_TIMES=' + (vkPassTimes ? '1' : '0'),
                 'DM_VK_PROF_SLOW=0',
                 'DM_VK_FP16=0',
+                'DM_VK_TEX_LOD_BIAS=' + texLodBias,
+                'DM_VK_REFL_SCALE=' + reflScale,
+                'DM_VK_REFL_SKIP=' + reflSkip,
+                'DM_VK_MIRROR_SKIP=' + mirrorSkip,
+                'DM_VK_FSR=' + (g.fsr === 'off' ? '0' : '1'),
+                'DM_VK_FSR_SHARP=' + ((typeof g.fsrSharpness === 'number' ? g.fsrSharpness : 80) / 100).toFixed(2),
                 'DM_AUDIO_BURSTS=48',
                 'DM_VK_MAX_ANISO=' + anisoVal
             );
@@ -1781,6 +2082,8 @@
             const overlay = c.device === 'touch' ? 1 : 0;
             const rumble = c.vibration ? 1 : 0;
             const docked = g.resolution === '1080p' ? 1 : 0;
+            const fsrOn = g.fsr === 'off' ? 0 : 1;
+            const fsrSharp = typeof g.fsrSharpness === 'number' ? Math.max(0, Math.min(100, Math.round(g.fsrSharpness))) : 80;
             const steer = c.steering === 'buttons' ? 0 : (c.steering === 'stick' ? 1 : 2);
             const lines = [
                 'overlay=' + overlay,
@@ -1789,7 +2092,9 @@
                 'fps=1',
                 'opacity=' + c.hudOpacity,
                 'grid=0',
-                'steer=' + steer
+                'steer=' + steer,
+                'fsr=' + fsrOn,
+                'fsr_sharp=' + fsrSharp
             ];
             return lines.join('\n') + '\n';
         }
@@ -1860,9 +2165,16 @@
                 }
                 const applyAutoHw = () => {
                     if (state.graphics.autoProfile === false) return;
+                    const stInfo = window.__hwInfo || {};
                     if (hwProfile === 'mali_mtk') {
-                        state.graphics.vulkanDriver = 'system';
+                        state.graphics.vulkanDriver = stInfo.panvkSupported ? 'panvk' : 'system';
                         state.graphics.gmem = false;
+                        state.graphics.panvkLinear = true;
+                        state.graphics.panvkJm = true;
+                        state.graphics.panvkDeferClears = true;
+                        state.graphics.panvkHostQueryReset = true;
+                        state.graphics.vkNativeR32f = true;
+                        state.graphics.vkAsyncPipe = true;
                     } else if (hwProfile === 'adreno_sys' || hwProfile === 'system') {
                         state.graphics.vulkanDriver = 'system';
                         state.graphics.gmem = true;
@@ -1903,12 +2215,73 @@
                                 if (!['540p', '720p', '1080p'].includes(state.graphics.resolution)) {
                                     state.graphics.resolution = '720p';
                                 }
+                                if (!['0.6', '0.75', '0.85', '1.0'].includes(state.graphics.renderScale)) {
+                                    state.graphics.renderScale = '1.0';
+                                }
+                                if (!['0.5', '0.75', '1.0'].includes(state.graphics.shadowScale)) {
+                                    state.graphics.shadowScale = '1.0';
+                                }
+                                if (!['high', 'med', 'low'].includes(state.graphics.texQuality)) {
+                                    state.graphics.texQuality = 'high';
+                                }
+                                if (!['high', 'med', 'low', 'off'].includes(state.graphics.reflQuality)) {
+                                    state.graphics.reflQuality = 'high';
+                                }
+                                if (!['high', 'med', 'low', 'off'].includes(state.graphics.mirrorQuality)) {
+                                    state.graphics.mirrorQuality = 'high';
+                                }
+                                if (!['smart', 'zerocopy', 'cached'].includes(state.graphics.gpuMemMode)) {
+                                    state.graphics.gpuMemMode = 'smart';
+                                }
+                                if (!parsedUi.nfshprState.graphics.dimensityRev || parsedUi.nfshprState.graphics.dimensityRev < 3) {
+                                    state.graphics.dmVkNocull = false;
+                                    state.graphics.shadowScale = '1.0';
+                                    state.graphics.gpuMemMode = 'smart';
+                                }
+                                if (!parsedUi.nfshprState.graphics.dimensityRev || parsedUi.nfshprState.graphics.dimensityRev < 5) {
+                                    state.graphics.vkUbwc = false;
+                                    state.graphics.vkCbDraws = true;
+                                    state.graphics.vkFp16 = false;
+                                    state.graphics.texQuality = state.graphics.texQuality || 'high';
+                                    state.graphics.reflQuality = state.graphics.reflQuality || 'high';
+                                    state.graphics.mirrorQuality = state.graphics.mirrorQuality || 'high';
+                                    state.graphics.dimensityRev = 5;
+                                }
                                 applyAutoHw();
                             }
                         }
                     } catch (e) {}
                 }
+                if (AndroidBridge.isInGame && AndroidBridge.isInGame()) {
+                    state.inGame = true;
+                    const initScr = AndroidBridge.getInitialScreen ? AndroidBridge.getInitialScreen() : 'graphics';
+                    state.currentScreen = ['controls', 'graphics', 'hud'].includes(initScr) ? initScr : 'graphics';
+                }
             } catch (e) {}
+        }
+
+        window.onLauncherModeChanged = function(inGame, screen) {
+            state.inGame = !!inGame;
+            loadFromAndroid();
+            if (screen && ['main', 'controls', 'graphics', 'hud'].includes(screen)) {
+                state.currentScreen = screen;
+            } else if (state.inGame) {
+                state.currentScreen = 'graphics';
+            }
+            state.animateScreen = false;
+            renderApp();
+        };
+
+        function returnToRunningGame() {
+            if (typeof AndroidBridge !== 'undefined' && AndroidBridge.returnToGame) {
+                const res = AndroidBridge.returnToGame(buildEnvText(), buildSettingsText(), buildUiJson());
+                if (res && res.startsWith('err:')) {
+                    showFacetedToast('Error', res.replace('err:', ''), 'racer');
+                }
+                return;
+            }
+            state.inGame = false;
+            navigateTo('main');
         }
 
         window.onAndroidBack = function() {
@@ -1927,6 +2300,10 @@
             }
             if (state.currentScreen === 'hud') {
                 navigateTo('controls');
+                return;
+            }
+            if (state.inGame) {
+                returnToRunningGame();
                 return;
             }
             if (state.currentScreen !== 'main') {
@@ -1981,12 +2358,13 @@
         }
 
         function downloadDiagnosticLog() {
-            const logPath = '/sdcard/Android/data/org.nx2a.nfshpr/files/log.txt';
+            const logPath = '/sdcard/Games/NFSHPR/logs/';
             if (typeof AndroidBridge !== 'undefined' && AndroidBridge.copyLog) {
                 const res = AndroidBridge.copyLog();
                 if (res && res.startsWith('ok:')) {
                     const parts = res.split(':');
-                    showFacetedToast(t('logCopied'), parts[1] + ' lines • ' + logPath, 'confirm');
+                    const savedTo = parts.slice(3).join(':') || '/sdcard/Games/NFSHPR/last_log.txt';
+                    showFacetedToast(t('logCopied'), parts[1] + ' lines • ' + savedTo, 'confirm');
                 } else {
                     showFacetedToast('Log', (res ? res.replace('err:', '') : 'Launch game first') + ' • ' + logPath, 'scpd');
                 }
@@ -2341,6 +2719,15 @@
         // Сеттеры вкладки ГРАФИКА
         function setGfxGmem(v) { state.graphics.gmem = (v === 'on'); state.graphics.autoProfile = false; renderApp(); }
         function setGfxResolution(v) { state.graphics.resolution = v; renderApp(); }
+        function setGfxRenderScale(v) { state.graphics.renderScale = v; renderApp(); }
+        function setGfxShadowScale(v) { state.graphics.shadowScale = v; renderApp(); }
+        function setGfxTexQuality(v) { state.graphics.texQuality = v; renderApp(); }
+        function setGfxReflQuality(v) { state.graphics.reflQuality = v; renderApp(); }
+        function setGfxMirrorQuality(v) { state.graphics.mirrorQuality = v; renderApp(); }
+        function setGfxVkUbwc(v) { state.graphics.vkUbwc = (v === 'on'); renderApp(); }
+        function setGfxVkCbDraws(v) { state.graphics.vkCbDraws = (v === 'on'); renderApp(); }
+        function setGfxVkPassTimes(v) { state.graphics.vkPassTimes = (v === 'on'); renderApp(); }
+        function setGfxGpuMemMode(v) { state.graphics.gpuMemMode = v; renderApp(); }
         function setGfxFsr(v) { state.graphics.fsr = v; renderApp(); }
         function setGfxFps(v) { state.graphics.fpsLimit = v; renderApp(); }
         function setGfxShadows(v) { state.graphics.shadows = v; renderApp(); }
@@ -2348,9 +2735,15 @@
         function setGfxAA(v) { state.graphics.aa = v; renderApp(); }
         function setGfxReflections(v) { state.graphics.reflections = v; renderApp(); }
         function setGfxDistance(v) { state.graphics.drawDistance = v; renderApp(); }
-        function setGfxVulkan(v) { state.graphics.autoProfile = false; state.graphics.vulkanDriver = v; renderApp(); }
+        function setGfxVulkan(v) { state.graphics.autoProfile = false; state.graphics.vulkanDriver = v; if (v === 'panvk') state.graphics.gmem = false; renderApp(); }
         function setGfxShaderCache(v) { state.graphics.shaderCache = (v === 'on'); renderApp(); }
         function setGfxDmVkNocull(v) { state.graphics.dmVkNocull = (v === 'on'); renderApp(); }
+        function setGfxPanvkLinear(v) { state.graphics.panvkLinear = (v === 'on'); renderApp(); }
+        function setGfxPanvkJm(v) { state.graphics.panvkJm = (v === 'on'); renderApp(); }
+        function setGfxPanvkDeferClears(v) { state.graphics.panvkDeferClears = (v === 'on'); renderApp(); }
+        function setGfxPanvkHostQueryReset(v) { state.graphics.panvkHostQueryReset = (v === 'on'); renderApp(); }
+        function setGfxVkNativeR32f(v) { state.graphics.vkNativeR32f = (v === 'on'); renderApp(); }
+        function setGfxVkAsyncPipe(v) { state.graphics.vkAsyncPipe = (v === 'on'); renderApp(); }
 
         // Редактор HUD
         function setHudPreset(preset) {

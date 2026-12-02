@@ -117,6 +117,7 @@ enum {
     OVM_FSR,
     OVM_FSR_SHARP,
     OVM_FPS,
+    OVM_LAUNCHER_CFG,
     OVM_COPY_LOG,
     OVM_EXPORT,
     OVM_IMPORT,
@@ -125,10 +126,10 @@ enum {
     OVM_N
 };
 #define OVM_TABS 2
-#define OVM_PER_TAB 5
+#define OVM_PER_TAB 6
 static const int OVM_TAB_ITEMS[OVM_TABS][OVM_PER_TAB] = {
-    {OVM_STEER, OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE},
-    {OVM_MODE, OVM_FSR, OVM_FSR_SHARP, OVM_FPS, OVM_COPY_LOG}
+    {OVM_STEER, OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_LAUNCHER_CFG},
+    {OVM_MODE, OVM_FSR, OVM_FSR_SHARP, OVM_FPS, OVM_LAUNCHER_CFG, OVM_COPY_LOG}
 };
 static const char *const OVM_TAB_NAMES[OVM_TABS] = {"Controls", "Graphics & Log"};
 #define OVM_ROWS (OVM_PER_TAB + 2)   // the tabs, a tab's rows (as many for every tab: the panel keeps its size), Resume

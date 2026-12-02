@@ -121,10 +121,12 @@ static void rot_drop_image(void) {
     g_rot.view = VK_NULL_HANDLE; g_rot.img = VK_NULL_HANDLE; g_rot.mem = VK_NULL_HANDLE;
 }
 
+enum { FSR_SRC_MAX = 8 };
 static struct {
     VkImage mid_img; VkDeviceMemory mid_mem; VkImageView mid_view;
     VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkDescriptorPool pool;
-    VkDescriptorSet easu_set, rcas_set;
+    VkDescriptorSet easu_sets[FSR_SRC_MAX], rcas_set;
+    VkImage src_imgs[FSR_SRC_MAX]; VkImageView src_views[FSR_SRC_MAX]; int nsrc, src_next;
     VkSampler lin_samp, near_samp;
     VkPipeline easu_pipe, rcas_pipe;
     VkFormat pfmt; VkExtent2D ext;
@@ -135,6 +137,11 @@ static void fsr_drop_image(void) {
     if (g_fsr.mid_img) vkDestroyImage(V.dev, g_fsr.mid_img, NULL);
     if (g_fsr.mid_mem) vkFreeMemory(V.dev, g_fsr.mid_mem, NULL);
     g_fsr.mid_view = VK_NULL_HANDLE; g_fsr.mid_img = VK_NULL_HANDLE; g_fsr.mid_mem = VK_NULL_HANDLE;
+    for (int i = 0; i < FSR_SRC_MAX; i++) {
+        if (g_fsr.src_views[i]) vkDestroyImageView(V.dev, g_fsr.src_views[i], NULL);
+        g_fsr.src_views[i] = VK_NULL_HANDLE; g_fsr.src_imgs[i] = VK_NULL_HANDLE;
+    }
+    g_fsr.nsrc = 0; g_fsr.src_next = 0;
 }
 
 static void swap_destroy(void) {
@@ -208,8 +215,8 @@ static int fsr_setup(void) {
         VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &b};
         VkPushConstantRange pr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8 * sizeof(float)};
-        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4};
-        VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 4, 1, &ps};
+        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, FSR_SRC_MAX + 2};
+        VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, FSR_SRC_MAX + 2, 1, &ps};
         VkSamplerCreateInfo si_lin = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, NULL, 0, VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
         VkSamplerCreateInfo si_near = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, NULL, 0, VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
@@ -220,7 +227,7 @@ static int fsr_setup(void) {
         if (!r) r = vkCreatePipelineLayout(V.dev, &pl, NULL, &g_fsr.layout);
         if (!r) r = vkCreateDescriptorPool(V.dev, &pi, NULL, &g_fsr.pool);
         VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_fsr.pool, 1, &g_fsr.dsl};
-        if (!r) r = vkAllocateDescriptorSets(V.dev, &ai, &g_fsr.easu_set);
+        for (int i = 0; i < FSR_SRC_MAX && !r; i++) r = vkAllocateDescriptorSets(V.dev, &ai, &g_fsr.easu_sets[i]);
         if (!r) r = vkAllocateDescriptorSets(V.dev, &ai, &g_fsr.rcas_set);
         if (!r) r = vkCreateSampler(V.dev, &si_lin, NULL, &g_fsr.lin_samp);
         if (!r) r = vkCreateSampler(V.dev, &si_near, NULL, &g_fsr.near_samp);
@@ -289,15 +296,22 @@ static int fsr_setup(void) {
 static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to);
 
 static void fsr_render(VkCommandBuffer cb, vkimg_t *im, VkImage tgt, VkImageView tview, int cx, int cy, int cw, int ch, int dx, int dy, int dw, int dh) {
-    static VkImageView src_view;
-    static VkImage last_src_img;
-    if (last_src_img != im->img) {
-        if (src_view) vkDestroyImageView(V.dev, src_view, NULL);
+    int slot = -1;
+    for (int i = 0; i < g_fsr.nsrc; i++) {
+        if (g_fsr.src_imgs[i] == im->img) { slot = i; break; }
+    }
+    if (slot < 0) {
+        if (g_fsr.nsrc < FSR_SRC_MAX) slot = g_fsr.nsrc++;
+        else {
+            slot = g_fsr.src_next++ % FSR_SRC_MAX;
+            vkDeviceWaitIdle(V.dev);
+            if (g_fsr.src_views[slot]) { vkDestroyImageView(V.dev, g_fsr.src_views[slot], NULL); g_fsr.src_views[slot] = VK_NULL_HANDLE; }
+        }
         VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, im->img, VK_IMAGE_VIEW_TYPE_2D, im->fmt, {0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        vkCreateImageView(V.dev, &vi, NULL, &src_view);
-        last_src_img = im->img;
-        VkDescriptorImageInfo ii = {g_fsr.lin_samp, src_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_fsr.easu_set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii};
+        if (vkCreateImageView(V.dev, &vi, NULL, &g_fsr.src_views[slot]) != VK_SUCCESS) return;
+        g_fsr.src_imgs[slot] = im->img;
+        VkDescriptorImageInfo ii = {g_fsr.lin_samp, g_fsr.src_views[slot], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_fsr.easu_sets[slot], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii};
         vkUpdateDescriptorSets(V.dev, 1, &wr, 0, NULL);
     }
 
@@ -315,7 +329,7 @@ static void fsr_render(VkCommandBuffer cb, vkimg_t *im, VkImage tgt, VkImageView
     VkRenderingInfo ri1 = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{0, 0}, g_sext}, 1, 0, 1, &ca1, NULL, NULL};
     vkCmdBeginRendering(cb, &ri1);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.easu_pipe);
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.layout, 0, 1, &g_fsr.easu_set, 0, NULL);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.layout, 0, 1, &g_fsr.easu_sets[slot], 0, NULL);
     VkViewport vp1 = {0, 0, (float)dw, (float)dh, 0, 1}; VkRect2D sc1 = {{0, 0}, {(uint32_t)dw, (uint32_t)dh}};
     vkCmdSetViewport(cb, 0, 1, &vp1); vkCmdSetScissor(cb, 0, 1, &sc1);
     float easu_pc[8] = {1.0f / iw, 1.0f / ih, iw, ih, u0, v0, du, dv};
@@ -390,10 +404,17 @@ static int swap_make(void) {
             }
         }
     }
+    VkCompositeAlphaFlagBitsKHR alpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+                                      : (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) ? VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR
+                                      : VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
     VkSwapchainCreateInfoKHR ci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, NULL, 0, g_surf, n, g_sfmt, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, g_next, 1,
-        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, g_pre,
-        (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) ? VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, pm, 1, VK_NULL_HANDLE};
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, g_pre, alpha, pm, 1, VK_NULL_HANDLE};
     VkResult r = vkCreateSwapchainKHR(V.dev, &ci, NULL, &g_swap);
+    if (r && ci.presentMode != VK_PRESENT_MODE_FIFO_KHR) {
+        VKLOG("swapchain mode %d failed (%d), falling back to FIFO", (int)ci.presentMode, r);
+        ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        r = vkCreateSwapchainKHR(V.dev, &ci, NULL, &g_swap);
+    }
     if (r) { VKLOG("[RED] swapchain creation failed: %d", r); swap_destroy(); return 0; }
     g_nsimg = 8; vkGetSwapchainImagesKHR(V.dev, g_swap, &g_nsimg, g_simg);
     for (uint32_t i = 0; i < g_nsimg; i++) { VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, g_simg[i], VK_IMAGE_VIEW_TYPE_2D, g_sfmt, {0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
@@ -595,6 +616,7 @@ static const char *const OVM_LABELS[OVM_N] = {
     [OVM_FSR] = "FSR 1.0 Upscaler",
     [OVM_FSR_SHARP] = "FSR Sharpness",
     [OVM_FPS] = "Show FPS",
+    [OVM_LAUNCHER_CFG] = "Launcher Settings",
     [OVM_COPY_LOG] = "Game Log",
     [OVM_EXPORT] = "Export save",
     [OVM_IMPORT] = "Import save",
@@ -603,6 +625,7 @@ static const char *const OVM_LABELS[OVM_N] = {
 };
 static const char *const OVM_BUTTONS[OVM_N] = {
     [OVM_EDIT] = "Edit",
+    [OVM_LAUNCHER_CFG] = "Open",
     [OVM_COPY_LOG] = "Copy Log",
     [OVM_EXPORT] = "Export",
     [OVM_IMPORT] = "Import"
@@ -1645,17 +1668,20 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
     vkimg_t *im = vk_tex(t);
     static uint64_t no_img, undrawn, shown;
     if (n == 600) { void crash_handlers_check(const char *when); crash_handlers_check("after 600 presents"); }
-    if (n % 600 == 0) {
+    static int report_iv = -1;
+    if (report_iv < 0) { const char *pt = getenv("DM_VK_PASS_TIMES"); report_iv = (pt && atoi(pt)) ? 180 : 600; }
+    if (n % (uint64_t)report_iv == 0) {
         extern struct { uint64_t draws, skip_prog, skip_rt, skip_pipe, passes, folded, dispatches, pipes_built, rt_kept, ns_exec, ns_desc, ns_pipe, max_pass_draws, bar_kept; } g_vkst; extern uint64_t g_ubd_landed, g_ubd_superseded, g_ubd_shadows, g_ubd_bytes, g_ns_submit, g_gpu_ns, g_pkg_n, g_pkg_bytes, g_pkg_ns, g_set_hits, g_set_new, g_ubd_racy, g_ns_set_build, g_ns_set_hash, g_ns_set_new, g_set_memo, g_set_memo_bad;
         static uint64_t psb, psh, psn, pe, pd, pp, ps, pb, pdr, pg, pkn, pkb, pkt, psm;
+        double iv = (double)report_iv, iv_ms = iv * 1e6;
         VKLOG("replay up to present %llu: draws %llu, skipped (no program %llu, no target %llu, no pipeline %llu), passes %llu, clears folded %llu, dispatches %llu, pipelines %llu; presents shown %llu, no image %llu, never drawn %llu; uniform updates landed %llu (superseded %llu, shadows %llu, CPU reads racing a GPU write %llu), same targets kept %llu, most draws in one pass %llu, passes kept across cache barriers %llu",
               (unsigned long long)n, (unsigned long long)g_vkst.draws, (unsigned long long)g_vkst.skip_prog, (unsigned long long)g_vkst.skip_rt, (unsigned long long)g_vkst.skip_pipe,
               (unsigned long long)g_vkst.passes, (unsigned long long)g_vkst.folded, (unsigned long long)g_vkst.dispatches, (unsigned long long)g_vkst.pipes_built,
               (unsigned long long)shown, (unsigned long long)no_img, (unsigned long long)undrawn, (unsigned long long)g_ubd_landed, (unsigned long long)g_ubd_superseded, (unsigned long long)g_ubd_shadows, (unsigned long long)g_ubd_racy, (unsigned long long)g_vkst.rt_kept, (unsigned long long)g_vkst.max_pass_draws, (unsigned long long)g_vkst.bar_kept);
-        double nd = g_vkst.draws > pdr ? (double)(g_vkst.draws - pdr) / 600 : 0;
-        VKLOG("replay per frame (last 600): %.0f draws, replay %.2f ms (descriptor sets %.2f, pipeline keys %.2f), queue submit %.2f ms, uniform shadows %.0f KB; GPU busy %.2f ms; texture uploads %.1f (%.2f MB, %.2f ms); descriptor sets reused %llu, new %llu (collecting %.2f ms, hashing %.2f, new ones %.2f), kept per stage %.0f a frame (memo differences %llu)",
-              nd, (g_vkst.ns_exec - pe) / 6e8, (g_vkst.ns_desc - pd) / 6e8, (g_vkst.ns_pipe - pp) / 6e8, (g_ns_submit - ps) / 6e8, (g_ubd_bytes - pb) / 600.0 / 1024, (g_gpu_ns - pg) / 6e8, (g_pkg_n - pkn) / 600.0, (g_pkg_bytes - pkb) / 600.0 / 1048576, (g_pkg_ns - pkt) / 6e8, (unsigned long long)g_set_hits, (unsigned long long)g_set_new, (g_ns_set_build - psb) / 6e8, (g_ns_set_hash - psh) / 6e8, (g_ns_set_new - psn) / 6e8,
-              (g_set_memo - psm) / 600.0, (unsigned long long)g_set_memo_bad);
+        double nd = g_vkst.draws > pdr ? (double)(g_vkst.draws - pdr) / iv : 0;
+        VKLOG("replay per frame (last %d): %.0f draws, replay %.2f ms (descriptor sets %.2f, pipeline keys %.2f), queue submit %.2f ms, uniform shadows %.0f KB; GPU busy %.2f ms; texture uploads %.1f (%.2f MB, %.2f ms); descriptor sets reused %llu, new %llu (collecting %.2f ms, hashing %.2f, new ones %.2f), kept per stage %.0f a frame (memo differences %llu)",
+              report_iv, nd, (g_vkst.ns_exec - pe) / iv_ms, (g_vkst.ns_desc - pd) / iv_ms, (g_vkst.ns_pipe - pp) / iv_ms, (g_ns_submit - ps) / iv_ms, (g_ubd_bytes - pb) / iv / 1024, (g_gpu_ns - pg) / iv_ms, (g_pkg_n - pkn) / iv, (g_pkg_bytes - pkb) / iv / 1048576, (g_pkg_ns - pkt) / iv_ms, (unsigned long long)g_set_hits, (unsigned long long)g_set_new, (g_ns_set_build - psb) / iv_ms, (g_ns_set_hash - psh) / iv_ms, (g_ns_set_new - psn) / iv_ms,
+              (g_set_memo - psm) / iv, (unsigned long long)g_set_memo_bad);
         void vk_pass_report(void); vk_pass_report();
         pe = g_vkst.ns_exec; pd = g_vkst.ns_desc; pp = g_vkst.ns_pipe; ps = g_ns_submit; pb = g_ubd_bytes; pdr = g_vkst.draws; pg = g_gpu_ns; pkn = g_pkg_n; pkb = g_pkg_bytes; pkt = g_pkg_ns; psb = g_ns_set_build; psh = g_ns_set_hash; psn = g_ns_set_new; psm = g_set_memo;
     }

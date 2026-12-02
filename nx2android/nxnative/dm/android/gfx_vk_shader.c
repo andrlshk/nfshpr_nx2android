@@ -260,6 +260,87 @@ static uint32_t *spv_add_outputs(const uint32_t *w, uint32_t nw, uint32_t mask, 
     memcpy(&o[no], &w[fn], (nw - fn) * 4); no += nw - fn;
     o[3] = bound; *onw = no; return o;
 }
+// Automatic FP16 (RelaxedPrecision) pass for fragment shaders (DM_VK_FP16=1, startup):
+// On Mali Valhall GPUs (e.g. Mali-G615), FP16 arithmetic runs at 2x throughput with half the register pressure.
+// Decorates safe FP32 scalar/vector arithmetic and GLSL.std.450 math results with OpDecorate <id> RelaxedPrecision,
+// while preserving full FP32 precision for texture coordinates, bitcasts, float-to-int conversions, and gl_FragDepth.
+static uint32_t *spv_fp16(const uint32_t *w, uint32_t nw, uint32_t *onw) {
+    if (nw < 5 || w[0] != 0x07230203u) return NULL;
+    uint32_t bound = w[3];
+    if (!bound || bound > (1u << 20)) return NULL;
+    uint32_t fn = 0, last_annot = 0, first_type = 0, glsl = 0;
+    uint8_t *f32t = calloc(bound, 1), *want = calloc(bound, 1), *nofp16 = calloc(bound, 1), *fdep = calloc(bound, 1);
+    if (!f32t || !want || !nofp16 || !fdep) goto fail;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || i + n > nw) goto fail;
+        if (op == 54) { fn = i; break; }
+        if (op == 11 && n >= 3 && !memcmp(&w[i + 2], "GLSL.std.450", 12)) glsl = w[i + 1];
+        if (op == 71 || op == 72 || op == 73 || op == 74 || op == 75 || op == 332 || op == 5632 || op == 5633) last_annot = i + n;
+        if (!first_type && ((op >= 19 && op <= 59) || op == 1)) first_type = i;
+        if (op == 22 && n == 3 && w[i + 2] == 32 && w[i + 1] < bound) f32t[w[i + 1]] = 1;
+        if (op == 23 && n == 4 && w[i + 1] < bound && w[i + 2] < bound && f32t[w[i + 2]]) f32t[w[i + 1]] = 1;
+        if (op == 71 && n == 3 && w[i + 2] == 0 && w[i + 1] < bound) nofp16[w[i + 1]] = 1;
+        if (op == 71 && n >= 4 && w[i + 2] == 11 && w[i + 3] == 22 && w[i + 1] < bound) fdep[w[i + 1]] = 1;
+        i += n;
+    }
+    uint32_t ins = last_annot ? last_annot : first_type;
+    if (!fn || !ins || ins < 5 || ins > fn) goto fail;
+    for (uint32_t i = fn; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || i + n > nw) goto fail;
+        if ((op >= 87 && op <= 98) || op == 105) {
+            for (uint32_t k = 4; k < n; k++) if (w[i + k] < bound) nofp16[w[i + k]] = 1;
+        } else if (op == 99) {
+            for (uint32_t k = 1; k < n; k++) if (w[i + k] < bound) nofp16[w[i + k]] = 1;
+        } else if ((op == 109 || op == 110 || op == 124) && n >= 4) {
+            if (w[i + 3] < bound) nofp16[w[i + 3]] = 1;
+        } else if (op == 62 && n >= 3 && w[i + 1] < bound && fdep[w[i + 1]] && w[i + 2] < bound) {
+            nofp16[w[i + 2]] = 1;
+        } else if (n >= 4 && w[i + 1] < bound && f32t[w[i + 1]] && w[i + 2] < bound) {
+            int ok = (op == 127 || op == 129 || op == 131 || op == 133 || op == 136 || op == 142 || op == 148);
+            if (!ok && op == 12 && n >= 5 && glsl && w[i + 3] == glsl) {
+                uint32_t x = w[i + 4];
+                ok = (x == 4 || x == 26 || x == 27 || x == 28 || x == 29 || x == 30 || x == 31 || x == 32 ||
+                      x == 37 || x == 40 || x == 43 || x == 46 || x == 48 || x == 49 || x == 50 ||
+                      x == 69 || x == 71 || x == 79 || x == 80 || x == 81);
+            }
+            if (ok) want[w[i + 2]] = 1;
+        }
+        i += n;
+    }
+    // Propagate FP32 requirement backward through UV/depth arithmetic chains (2 passes)
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t i = fn; i < nw;) {
+            uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+            if ((op == 79 || op == 80 || op == 81 || op == 127 || op == 129 || op == 131 || op == 133 || op == 136 || op == 142 || op == 148 || op == 12) &&
+                n >= 4 && w[i + 2] < bound && nofp16[w[i + 2]]) {
+                uint32_t start = (op == 12) ? 5 : 3;
+                uint32_t end = (op == 79) ? (n > 5 ? 5 : n) : (op == 81 ? 4 : n);
+                for (uint32_t k = start; k < end; k++) if (w[i + k] < bound) nofp16[w[i + k]] = 1;
+            }
+            i += n;
+        }
+    }
+    uint32_t ndec = 0;
+    for (uint32_t id = 1; id < bound; id++) if (want[id] && !nofp16[id]) ndec++;
+    if (!ndec) goto fail;
+    uint32_t *o = malloc(((size_t)nw + (size_t)ndec * 3) * 4);
+    if (!o) goto fail;
+    memcpy(o, w, (size_t)ins * 4);
+    uint32_t no = ins;
+    for (uint32_t id = 1; id < bound; id++) {
+        if (want[id] && !nofp16[id]) { o[no++] = (3u << 16) | 71u; o[no++] = id; o[no++] = 0u; }
+    }
+    memcpy(&o[no], &w[ins], (size_t)(nw - ins) * 4);
+    no += nw - ins;
+    free(f32t); free(want); free(nofp16); free(fdep);
+    *onw = no;
+    return o;
+fail:
+    free(f32t); free(want); free(nofp16); free(fdep);
+    return NULL;
+}
 static nvn_hmap g_shaders = {.klen = 16};   // {key, stage} → vkshader_t*
 static pthread_mutex_t g_sh_mu = PTHREAD_MUTEX_INITIALIZER;
 // Shared layouts keep pipeline layouts and descriptor bindings reusable across shaders; g_sh_mu protects this cache too.
@@ -373,6 +454,8 @@ static vkshader_t *vk_shader_q(uint64_t key, int stage, int quiet) {
           else if (op == 12 && n >= 5 && glsl && w[i + 3] == glsl) { uint32_t *x = &w[i + 4];   // OpExtInst: FMin 37 → NMin 79, FMax 40 → NMax 80, FClamp 43 → NClamp 81
               if (*x == 37) *x = 79; else if (*x == 40) *x = 80; else if (*x == 43) *x = 81; }
           i += n; } }
+    { static int fp16_on = -1; if (fp16_on < 0) { const char *e = getenv("DM_VK_FP16"); fp16_on = e && atoi(e) != 0; if (fp16_on) VKLOG("shaders: RelaxedPrecision FP16 fragment pass enabled (DM_VK_FP16=1)"); }
+      if (fp16_on && stage == 1) { uint32_t n2 = 0, *w2 = spv_fp16(w, nw, &n2); if (w2) { free(w); w = w2; nw = n2; } } }
     spv_io_locs(w, nw, &s->in_locs, &s->out_locs);
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, (size_t)nw * 4, w};
     VkResult vr = vkCreateShaderModule(V.dev, &ci, NULL, &s->mod); s->spv = w; s->nspv = nw;
