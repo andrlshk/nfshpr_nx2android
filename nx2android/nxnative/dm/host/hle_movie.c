@@ -256,11 +256,21 @@ static void md_rgba(const vpx_image_t *im, uint8_t *dst, int w, int h) {
     #define CL(v) ((v) < 0 ? 0 : (v) > 255 ? 255 : (v))
     for (int y = 0; y < ch; y++) {
         const uint8_t *py = im->planes[0] + (size_t)y * im->stride[0], *pu = im->planes[1] + (size_t)(y >> 1) * im->stride[1], *pv = im->planes[2] + (size_t)(y >> 1) * im->stride[2];
-        uint8_t *o = dst + (size_t)y * w * 4;
-        for (int x = 0; x < cw; x++) {
+        uint32_t *o = (uint32_t *)(dst + (size_t)y * w * 4);
+        int x = 0;
+        for (; x + 1 < cw; x += 2) {
+            int u = pu[x >> 1] - 128, v = pv[x >> 1] - 128;
+            int dr = RV * v + 32768, dg = -GU * u - GV * v + 32768, db = BU * u + 32768;
+            int l0 = (py[x] - y0) * Y, l1 = (py[x + 1] - y0) * Y;
+            int r0 = CL((l0 + dr) >> 16), g0 = CL((l0 + dg) >> 16), b0 = CL((l0 + db) >> 16);
+            int r1 = CL((l1 + dr) >> 16), g1 = CL((l1 + dg) >> 16), b1 = CL((l1 + db) >> 16);
+            o[x] = 0xff000000u | (uint32_t)r0 | ((uint32_t)g0 << 8) | ((uint32_t)b0 << 16);
+            o[x + 1] = 0xff000000u | (uint32_t)r1 | ((uint32_t)g1 << 8) | ((uint32_t)b1 << 16);
+        }
+        if (x < cw) {
             int l = (py[x] - y0) * Y, u = pu[x >> 1] - 128, v = pv[x >> 1] - 128;
-            int r = (l + RV * v + 32768) >> 16, g = (l - GU * u - GV * v + 32768) >> 16, b = (l + BU * u + 32768) >> 16;
-            o[4 * x] = (uint8_t)CL(r); o[4 * x + 1] = (uint8_t)CL(g); o[4 * x + 2] = (uint8_t)CL(b); o[4 * x + 3] = 255;
+            int r = CL((l + RV * v + 32768) >> 16), g = CL((l - GU * u - GV * v + 32768) >> 16), b = CL((l + BU * u + 32768) >> 16);
+            o[x] = 0xff000000u | (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16);
         }
     }
     #undef CL

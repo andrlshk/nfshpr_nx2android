@@ -19,6 +19,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
+import android.system.Os;
+import android.system.OsConstants;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
@@ -38,14 +40,32 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.Locale;
 
 public class MainActivity extends Activity {
     private static final String GAME_DIR = "/sdcard/Games/NFSHPR";
     private WebView webView;
+    private boolean inGameMode = false;
+    private String initialScreen = "main";
+
+    private void applyLaunchIntent(Intent intent) {
+        if (intent != null) {
+            inGameMode = intent.getBooleanExtra("in_game", false);
+            String scr = intent.getStringExtra("screen");
+            initialScreen = (scr != null && !scr.isEmpty()) ? scr : (inGameMode ? "graphics" : "main");
+        } else {
+            inGameMode = false;
+            initialScreen = "main";
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        applyLaunchIntent(getIntent());
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().setFlags(
             WindowManager.LayoutParams.FLAG_FULLSCREEN,
@@ -96,7 +116,21 @@ public class MainActivity extends Activity {
         setContentView(webView);
 
         hideSystemUi();
+        archiveLogToGamesDir(true);
         webView.loadUrl("file:///android_asset/index.html");
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        applyLaunchIntent(intent);
+        archiveLogToGamesDir(false);
+        if (webView != null) {
+            String js = "window.onLauncherModeChanged && window.onLauncherModeChanged("
+                + (inGameMode ? "true" : "false") + ", '" + initialScreen.replace("'", "") + "')";
+            webView.evaluateJavascript(js, null);
+        }
     }
 
     @Override
@@ -169,6 +203,72 @@ public class MainActivity extends Activity {
 
     private String cachedGpuRenderer = null;
     private String cachedGpuVendor = null;
+    private long lastArchivedLogKey = 0L;
+
+    private String buildDiagnosticHeader(File appDir) {
+        detectGpuStrings();
+        String soc = Build.HARDWARE != null ? Build.HARDWARE : "";
+        if (Build.VERSION.SDK_INT >= 31 && Build.SOC_MODEL != null && !Build.SOC_MODEL.isEmpty() && !"unknown".equalsIgnoreCase(Build.SOC_MODEL)) {
+            soc = Build.SOC_MODEL;
+        }
+        String rawEnv = readTextFile(new File(GAME_DIR + "/env.txt"));
+        if (rawEnv.isEmpty()) rawEnv = readTextFile(new File(appDir, "env.txt"));
+        StringBuilder activeEnv = new StringBuilder();
+        for (String line : rawEnv.split("\n")) {
+            String t = line.trim();
+            if (!t.isEmpty() && !t.startsWith("#")) {
+                activeEnv.append(t).append("\n");
+            }
+        }
+        StringBuilder header = new StringBuilder();
+        header.append("=== NFSHPR Diagnostic Header ===\n");
+        header.append("Device: ").append(Build.MODEL).append(" | SoC: ").append(soc).append("\n");
+        header.append("GPU: ").append(cachedGpuRenderer).append("\n");
+        header.append("Android: ").append(Build.VERSION.RELEASE).append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n");
+        if (activeEnv.length() > 0) {
+            header.append("--- Active env.txt ---\n").append(activeEnv);
+        }
+        header.append("--- Runtime log.txt ---\n");
+        return header.toString();
+    }
+
+    private String archiveLogToGamesDir(boolean createTimestamped) {
+        try {
+            File appDir = getAppFilesDir();
+            File logFile = new File(appDir, "log.txt");
+            if (!logFile.exists() || logFile.length() == 0) {
+                File prev = new File(appDir, "log.prev.txt");
+                if (prev.exists() && prev.length() > 0) logFile = prev;
+                else return "";
+            }
+            String txt = readTextFile(logFile);
+            if (txt.isEmpty()) return "";
+            String full = buildDiagnosticHeader(appDir) + txt;
+            File lastLog = new File(GAME_DIR + "/last_log.txt");
+            writeTextFile(lastLog, full);
+
+            long key = logFile.length() ^ (logFile.lastModified() * 31L);
+            if (createTimestamped && key != lastArchivedLogKey) {
+                lastArchivedLogKey = key;
+                File logsDir = new File(GAME_DIR + "/logs");
+                if (!logsDir.exists()) logsDir.mkdirs();
+                String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date(logFile.lastModified() > 0 ? logFile.lastModified() : System.currentTimeMillis()));
+                File tsFile = new File(logsDir, "log_" + stamp + ".txt");
+                writeTextFile(tsFile, full);
+                File[] files = logsDir.listFiles((d, name) -> name.startsWith("log_") && name.endsWith(".txt"));
+                if (files != null && files.length > 15) {
+                    Arrays.sort(files, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+                    for (int i = 0; i < files.length - 15; i++) {
+                        try { files[i].delete(); } catch (Throwable ignored) {}
+                    }
+                }
+                return tsFile.getAbsolutePath();
+            }
+            return lastLog.getAbsolutePath();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
 
     private void detectGpuStrings() {
         if (cachedGpuRenderer != null) return;
@@ -218,6 +318,19 @@ public class MainActivity extends Activity {
                 boolean storage = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
                 boolean romfsOk = new File(GAME_DIR + "/RomFS").isDirectory();
                 boolean hasKgsl = new File("/dev/kgsl-3d0").exists();
+                File maliDev = new File("/dev/mali0");
+                boolean hasMali = maliDev.exists() && maliDev.canRead() && maliDev.canWrite();
+                long pageSize = 4096;
+                try {
+                    pageSize = Os.sysconf(OsConstants._SC_PAGESIZE);
+                } catch (Throwable ignored) {}
+                String nativeLibDir = getApplicationInfo() != null ? getApplicationInfo().nativeLibraryDir : "";
+                boolean hasBundledPanvk = nativeLibDir != null && !nativeLibDir.isEmpty()
+                    && new File(nativeLibDir, "libvulkan_panfrost.so").isFile();
+                boolean hasBundledPanvkJm = nativeLibDir != null && !nativeLibDir.isEmpty()
+                    && new File(nativeLibDir, "libvulkan_panfrost_jm.so").isFile();
+                boolean panvkSupported = hasMali && Build.VERSION.SDK_INT >= 30 && pageSize == 4096
+                    && (hasBundledPanvk || hasBundledPanvkJm);
                 String socModel = Build.HARDWARE != null ? Build.HARDWARE : "";
                 String socMaker = "";
                 if (Build.VERSION.SDK_INT >= 31) {
@@ -230,8 +343,10 @@ public class MainActivity extends Activity {
                 }
                 String gpuLow = cachedGpuRenderer.toLowerCase();
                 String makerLow = socMaker.toLowerCase();
+                String socLow = socModel.toLowerCase();
                 String profile;
-                if (gpuLow.contains("mali") || gpuLow.contains("immortalis") || makerLow.contains("mediatek") || socModel.toLowerCase().startsWith("mt")) {
+                if (gpuLow.contains("mali") || gpuLow.contains("immortalis") || hasMali
+                    || makerLow.contains("mediatek") || socLow.startsWith("mt") || socLow.contains("dimensity")) {
                     profile = "mali_mtk";
                 } else if (gpuLow.contains("adreno") && (gpuLow.contains("8") && gpuLow.matches(".*adreno[^0-9]*8[0-9]{2}.*"))) {
                     profile = "adreno_sys";
@@ -245,12 +360,18 @@ public class MainActivity extends Activity {
                 o.put("gameInstalled", true);
                 o.put("device", Build.MODEL);
                 o.put("android", Build.VERSION.RELEASE);
+                o.put("sdkInt", Build.VERSION.SDK_INT);
                 o.put("gpuRenderer", cachedGpuRenderer);
                 o.put("gpuVendor", cachedGpuVendor);
                 o.put("socModel", socModel);
                 o.put("socMaker", socMaker);
                 o.put("cpuCores", Runtime.getRuntime().availableProcessors());
                 o.put("hasKgsl", hasKgsl);
+                o.put("hasMali", hasMali);
+                o.put("pageSize", pageSize);
+                o.put("hasBundledPanvk", hasBundledPanvk);
+                o.put("hasBundledPanvkJm", hasBundledPanvkJm);
+                o.put("panvkSupported", panvkSupported);
                 o.put("gpuProfile", profile);
                 return o.toString();
             } catch (Exception e) {
@@ -339,7 +460,27 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public boolean isInGame() {
+            return inGameMode;
+        }
+
+        @JavascriptInterface
+        public String getInitialScreen() {
+            return initialScreen;
+        }
+
+        @JavascriptInterface
+        public String returnToGame(String envText, String settingsText, String uiJson) {
+            String saved = saveConfig(envText, settingsText, uiJson);
+            if (saved.startsWith("err:")) return saved;
+            inGameMode = false;
+            runOnUiThread(() -> finish());
+            return "ok";
+        }
+
+        @JavascriptInterface
         public String launchGame(String envText, String settingsText, String uiJson) {
+            archiveLogToGamesDir(true);
             String saved = saveConfig(envText, settingsText, uiJson);
             if (saved.startsWith("err:")) return saved;
             String extErr = ensureGameDataExtracted(getAppFilesDir());
@@ -375,39 +516,19 @@ public class MainActivity extends Activity {
             if (txt.isEmpty()) {
                 return "err:Лог пока пуст (" + logFile.getAbsolutePath() + ")";
             }
-            detectGpuStrings();
-            String soc = Build.HARDWARE != null ? Build.HARDWARE : "";
-            if (Build.VERSION.SDK_INT >= 31 && Build.SOC_MODEL != null && !Build.SOC_MODEL.isEmpty() && !"unknown".equalsIgnoreCase(Build.SOC_MODEL)) {
-                soc = Build.SOC_MODEL;
-            }
-            String rawEnv = readTextFile(new File(GAME_DIR + "/env.txt"));
-            if (rawEnv.isEmpty()) rawEnv = readTextFile(new File(appDir, "env.txt"));
-            StringBuilder activeEnv = new StringBuilder();
-            for (String line : rawEnv.split("\n")) {
-                String t = line.trim();
-                if (!t.isEmpty() && !t.startsWith("#")) {
-                    activeEnv.append(t).append("\n");
-                }
-            }
-            StringBuilder header = new StringBuilder();
-            header.append("=== NFSHPR Diagnostic Header ===\n");
-            header.append("Device: ").append(Build.MODEL).append(" | SoC: ").append(soc).append("\n");
-            header.append("GPU: ").append(cachedGpuRenderer).append("\n");
-            header.append("Android: ").append(Build.VERSION.RELEASE).append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n");
-            if (activeEnv.length() > 0) {
-                header.append("--- Active env.txt ---\n").append(activeEnv);
-            }
-            header.append("--- Runtime log.txt ---\n");
+            String savedPath = archiveLogToGamesDir(true);
+            String header = buildDiagnosticHeader(appDir);
 
             final int maxTail = 131072; // ~128 KB tail limit to avoid Binder TransactionTooLargeException
             String tail = txt;
+            String truncNote = "";
             if (tail.length() > maxTail) {
                 tail = tail.substring(tail.length() - maxTail);
                 int nl = tail.indexOf('\n');
                 if (nl >= 0 && nl < 4096) tail = tail.substring(nl + 1);
-                header.append("[... truncated to last ~128 KB ...]\n");
+                truncNote = "[... truncated to last ~128 KB; full log saved in /sdcard/Games/NFSHPR/logs/ ...]\n";
             }
-            final String clip = header.toString() + tail;
+            final String clip = header + truncNote + tail;
             runOnUiThread(() -> {
                 try {
                     ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -417,7 +538,7 @@ public class MainActivity extends Activity {
                 } catch (Throwable ignored) {}
             });
             int lines = clip.split("\n").length;
-            return "ok:" + lines + ":" + clip.length();
+            return "ok:" + lines + ":" + clip.length() + (savedPath.isEmpty() ? "" : ":" + savedPath);
         }
     }
 }

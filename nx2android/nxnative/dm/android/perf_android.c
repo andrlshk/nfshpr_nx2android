@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include "dm.h"
 
 typedef struct APerformanceHintManager APerformanceHintManager;
@@ -47,8 +48,14 @@ static int64_t perf_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONI
 // fills the frame, so its GPU time says little about what 60 would need. Any Vulkan driver on KGSL (Qualcomm's, Turnip)
 static void gpu_turbo(void) {
     static int on;   // what was last set
+    static int no_kgsl;
     const char *e = getenv("DM_GPU_TURBO"); int want = e && atoi(e) > 0;
-    if (want == on) return;
+    if (want == on || no_kgsl) return;
+    if (access("/dev/kgsl-3d0", F_OK) != 0) {
+        no_kgsl = 1;
+        if (want) LOG("[perf] DM_GPU_TURBO=%d: no /dev/kgsl-3d0 (non-Adreno GPU); leaving GPU DVFS to system/PanVK", want);
+        return;
+    }
     struct { unsigned type; void *value; size_t size; } prop; uint32_t enable = !want;   // (kgsl.h kgsl_device_getproperty; KGSL_PROP_PWRCTRL 0xE: 0 = power control off)
     prop.type = 0xE; prop.value = &enable; prop.size = sizeof enable;
     int fd = open("/dev/kgsl-3d0", O_RDWR); int r = fd < 0 ? -1 : ioctl(fd, _IOW(0x09, 0x32, prop), &prop);   // IOCTL_KGSL_SETPROPERTY
@@ -124,20 +131,79 @@ static void hint_threads_scan(int32_t self) {
     LOG("[perf] ADPF session threads:%s", l);
 }
 
-// DM_PIN_REPLAY (start-up): the replay thread (DM_NVN_ASYNC, hle_nvn.c replay_main) kept to the fastest cores. prime: the cores of the highest maximum clock
-// (a Snapdragon 8+ Gen 1's Cortex-X2), big: every core above the lowest maximum clock. Left to the scheduler, Unicorn Overlord's battle map replay took
-// 13 to 20 ms a frame from run to run with the same ~3,500 draws
+// DM_PIN_REPLAY (start-up): the replay thread (DM_NVN_ASYNC, hle_nvn.c replay_main) kept to the fastest cores.
+// prime: highest-clock core(s); big_noprime: non-prime big cores (avoids competing with a Prime-pinned main thread); big: all non-little cores.
 void dm_perf_replay_thread(void) {
     const char *e = getenv("DM_PIN_REPLAY"); if (!e || !*e || !strcmp(e, "0")) return;
-    int prime = !strcmp(e, "prime"); long n = sysconf(_SC_NPROCESSORS_CONF); if (n > 32) n = 32;
-    long mhz[32] = {0}, hi = 0, lo = 0;
+    int prime = !strcmp(e, "prime"), noprime = !strcmp(e, "big_noprime");
+    long n = sysconf(_SC_NPROCESSORS_CONF); if (n > 32) n = 32;
+    long mhz[32] = {0}, hi = 0, lo = 0; int nhigh = 0;
     for (long c = 0; c < n; c++) { char p[96]; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c); FILE *f = fopen(p, "r");
         if (f) { if (fscanf(f, "%ld", &mhz[c]) != 1) mhz[c] = 0; fclose(f); } mhz[c] /= 1000; if (mhz[c] > hi) hi = mhz[c]; if (mhz[c] && (!lo || mhz[c] < lo)) lo = mhz[c]; }
     if (!hi || hi == lo) { LOG("[perf] DM_PIN_REPLAY: the cores' clocks are unknown or all alike, not pinned"); return; }
-    cpu_set_t set; CPU_ZERO(&set); char l[96]; size_t o = 0;
-    for (long c = 0; c < n; c++) if (prime ? mhz[c] == hi : mhz[c] > lo) { CPU_SET(c, &set); o += snprintf(l + o, sizeof l - o, " %ld", c); }
-    if (sched_setaffinity(0, sizeof set, &set)) { LOG("[perf] DM_PIN_REPLAY: sched_setaffinity refused"); return; }
-    LOG("[perf] replay thread on CPUs%s (%s, up to %ld MHz)", l, prime ? "prime" : "big", hi);
+    for (long c = 0; c < n; c++) if (mhz[c] == hi) nhigh++;
+    cpu_set_t set; CPU_ZERO(&set); char l[96]; size_t o = 0; int cnt = 0;
+    if (noprime && nhigh == 1) {
+        for (long c = 0; c < n; c++) if (mhz[c] > lo && mhz[c] < hi) { CPU_SET(c, &set); o += snprintf(l + o, sizeof l - o, " %ld", c); cnt++; }
+    }
+    if (!cnt) {
+        for (long c = 0; c < n; c++) if (prime ? mhz[c] == hi : mhz[c] > lo) { CPU_SET(c, &set); o += snprintf(l + o, sizeof l - o, " %ld", c); cnt++; }
+    }
+    int pr = setpriority(PRIO_PROCESS, 0, -8);
+    if (!cnt || sched_setaffinity(0, sizeof set, &set)) { LOG("[perf] DM_PIN_REPLAY: sched_setaffinity refused (nice -8 ret=%d)", pr); return; }
+    LOG("[perf] replay thread on CPUs%s (%s, up to %ld MHz, nice -8 ret=%d)", l, prime ? "prime" : (noprime ? "big_noprime" : "big"), hi, pr);
+}
+
+// DM_PIN_MAIN (start-up): pin the game's frame-pacing / render thread to the highest-clock Prime core(s)
+// with elevated priority so Android's scheduler never migrates it onto little cores during 60 FPS races.
+void dm_perf_main_thread(void) {
+    const char *e = getenv("DM_PIN_MAIN"); if (!e || !*e || !strcmp(e, "0")) return;
+    int prime = !strcmp(e, "prime");
+    long n = sysconf(_SC_NPROCESSORS_CONF); if (n > 32) n = 32;
+    long mhz[32] = {0}, hi = 0, lo = 0;
+    for (long c = 0; c < n; c++) { char p[96]; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c); FILE *f = fopen(p, "r");
+        if (f) { if (fscanf(f, "%ld", &mhz[c]) != 1) mhz[c] = 0; fclose(f); } mhz[c] /= 1000; if (mhz[c] > hi) hi = mhz[c]; if (mhz[c] && (!lo || mhz[c] < lo)) lo = mhz[c]; }
+    int pr = setpriority(PRIO_PROCESS, 0, -10);
+    if (!hi || hi == lo) { LOG("[perf] DM_PIN_MAIN: clocks uniform, priority boosted (nice -10 ret=%d)", pr); return; }
+    cpu_set_t set; CPU_ZERO(&set); char l[96]; size_t o = 0; int cnt = 0;
+    for (long c = 0; c < n; c++) if (prime ? mhz[c] == hi : mhz[c] > lo) { CPU_SET(c, &set); o += snprintf(l + o, sizeof l - o, " %ld", c); cnt++; }
+    if (!cnt || sched_setaffinity(0, sizeof set, &set)) { LOG("[perf] DM_PIN_MAIN: sched_setaffinity refused (nice -10 ret=%d)", pr); return; }
+    LOG("[perf] game render thread pinned to CPUs%s (%s, %ld MHz, nice -10 ret=%d)", l, prime ? "prime" : "big", hi, pr);
+}
+
+// Vulkan driver threads (Mali / PanVK kbase event & completion threads) are created inside
+// vkCreateInstance / vkCreateDevice and inherit the calling thread's CPU affinity. On big.LITTLE
+// SoCs like MediaTek Dimensity 8300/8350 (1 prime + 3 big + 4 little), keeping them off a pinned
+// single prime core avoids queuing behind the main game thread.
+static cpu_set_t g_drv_saved_aff;
+static int g_drv_saved_ok;
+void dm_perf_driver_offload_begin(void) {
+    g_drv_saved_ok = sched_getaffinity(0, sizeof g_drv_saved_aff, &g_drv_saved_aff) == 0;
+    long n = sysconf(_SC_NPROCESSORS_CONF); if (n <= 1) return;
+    if (n > 32) n = 32;
+    long mhz[32] = {0}, hi = 0, lo = 0; int nhigh = 0;
+    for (long c = 0; c < n; c++) {
+        char p[96]; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c);
+        FILE *f = fopen(p, "r");
+        if (f) { if (fscanf(f, "%ld", &mhz[c]) != 1) mhz[c] = 0; fclose(f); }
+        mhz[c] /= 1000;
+        if (mhz[c] > hi) hi = mhz[c];
+        if (mhz[c] && (!lo || mhz[c] < lo)) lo = mhz[c];
+    }
+    if (!hi || hi == lo) return;
+    for (long c = 0; c < n; c++) if (mhz[c] == hi) nhigh++;
+    cpu_set_t set; CPU_ZERO(&set); int cnt = 0;
+    // Prefer non-prime big cores (e.g. Dimensity 8350's 3x A715 beside the 1x prime core); fall back to all big cores.
+    if (nhigh == 1) {
+        for (long c = 0; c < n; c++) if (mhz[c] > lo && mhz[c] < hi) { CPU_SET(c, &set); cnt++; }
+    }
+    if (!cnt) {
+        for (long c = 0; c < n; c++) if (mhz[c] > lo) { CPU_SET(c, &set); cnt++; }
+    }
+    if (cnt > 0) sched_setaffinity(0, sizeof set, &set);
+}
+void dm_perf_driver_offload_end(void) {
+    if (g_drv_saved_ok) { sched_setaffinity(0, sizeof g_drv_saved_aff, &g_drv_saved_aff); g_drv_saved_ok = 0; }
 }
 
 static int64_t g_work_start;

@@ -207,9 +207,90 @@ static void hold_sync(void) {
     pthread_mutex_unlock(&g_hold_mu);
 }
 static void shake_sensor(int on);   // the accelerometer, off in the background (input, below)
-static void go_background(void) { if (!atomic_load(&g_running) || atomic_exchange(&g_bg, 1)) return; dm_focus_set(2); dm_focus_set(3);   // through OutOfFocus, as a game sees HOME and then the suspension (front_mac.m does the same)
+static void hud_touch_reset(void);
+static void go_background(void) { if (!atomic_load(&g_running) || atomic_exchange(&g_bg, 1)) return; hud_touch_reset(); dm_focus_set(2); dm_focus_set(3);   // through OutOfFocus, as a game sees HOME and then the suspension (front_mac.m does the same)
     hold_sync(); dm_gfx_suspend(1); shake_sensor(0); }
-static void go_foreground(void) { if (!atomic_load(&g_running) || !atomic_exchange(&g_bg, 0)) return; dm_gfx_suspend(0); hold_sync(); dm_focus_set(2); shake_sensor(1); }
+static void settings_reload_live(void) {
+    // Reload live-adjustable settings from settings.txt and env.txt when returning from in-game Launcher Settings
+    char p[600]; snprintf(p, sizeof p, "%s/settings.txt", g_root); FILE *f = fopen(p, "r"); char line[256];
+    if (f) {
+        while (fgets(line, sizeof line, f)) {
+            int v;
+            if (sscanf(line, "overlay=%d", &v) == 1) atomic_store(&g_set_overlay, v != 0);
+            else if (sscanf(line, "rumble=%d", &v) == 1) { atomic_store(&g_set_rumble, v != 0); dm_haptics_android_set(v != 0); }
+            else if (sscanf(line, "fps=%d", &v) == 1) atomic_store(&g_set_fps, v != 0);
+            else if (sscanf(line, "steer=%d", &v) == 1) atomic_store(&g_set_steer, v < 0 ? 0 : v > 2 ? 2 : v);
+            else if (sscanf(line, "fsr=%d", &v) == 1) { atomic_store(&g_set_fsr, v != 0); setenv("DM_VK_FSR", v ? "1" : "0", 1); }
+            else if (sscanf(line, "fsr_sharp=%d", &v) == 1) {
+                v = v < 0 ? 0 : v > 100 ? 100 : v;
+                atomic_store(&g_set_fsr_sharp, v);
+                char buf[16]; snprintf(buf, sizeof buf, "%.2f", v / 100.0f); setenv("DM_VK_FSR_SHARPNESS", buf, 1);
+            }
+            else if (sscanf(line, "docked=%d", &v) == 1) { dm_set_opmode(v ? 1 : 0); }
+            else if (sscanf(line, "opacity=%d", &v) == 1) atomic_store(&g_set_opacity, v < OV_OPACITY_MIN ? OV_OPACITY_MIN : v > OV_OPACITY_MAX ? OV_OPACITY_MAX : v);
+        }
+        fclose(f);
+    }
+    snprintf(p, sizeof p, "%s/env.txt", g_root); f = fopen(p, "r");
+    if (f) {
+        static const char *const live_keys[] = {
+            "DM_VK_NOCULL", "DM_VK_FLIP_FRONT", "DM_VK_FSR", "DM_VK_FSR_SHARP",
+            "DM_FPS_PIN", "DM_WINDOW_FPS", "DM_VK_MAX_ANISO", "DM_VK_TEX_LOD_BIAS",
+            "DM_VK_REFL_SKIP", "DM_VK_MIRROR_SKIP", "DM_VK_CB_DRAWS", "DM_VK_SUBMIT_SPLIT",
+            "DM_VK_BAR_KEEP", "DM_VK_ASYNC_PIPE", NULL
+        };
+        while (fgets(line, sizeof line, f)) {
+            char *e = line + strlen(line); while (e > line && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ')) *--e = 0;
+            if (!line[0] || line[0] == '#') continue;
+            char *eq = strchr(line, '='); if (!eq) continue; *eq = 0;
+            for (int i = 0; live_keys[i]; i++) {
+                if (!strcmp(line, live_keys[i])) { setenv(line, eq + 1, 1); break; }
+            }
+        }
+        fclose(f);
+    }
+    extern void vk_samplers_invalidate(void) __attribute__((weak));
+    if (vk_samplers_invalidate) vk_samplers_invalidate();
+    dm_overlay_redraw();
+    LOG("[menu] live settings reloaded from launcher config (fsr=%d sharp=%d%% docked=%d nocull=%s flip_front=%s)",
+        atomic_load(&g_set_fsr), atomic_load(&g_set_fsr_sharp), dm_opmode() != 0,
+        getenv("DM_VK_NOCULL") ? getenv("DM_VK_NOCULL") : "0",
+        getenv("DM_VK_FLIP_FRONT") ? getenv("DM_VK_FLIP_FRONT") : "0");
+}
+static void open_launcher_settings(ANativeActivity *act) {
+    if (!act || !act->vm || !act->clazz) return;
+    JavaVM *vm = act->vm; JNIEnv *E = NULL; int detach = 0;
+    if ((*vm)->GetEnv(vm, (void **)&E, JNI_VERSION_1_6) != JNI_OK || !E) {
+        if ((*vm)->AttachCurrentThread(vm, &E, NULL) != JNI_OK || !E) return;
+        detach = 1;
+    }
+    do {
+        jobject a = act->clazz;
+        jclass cA = (*E)->GetObjectClass(E, a);
+        jclass cI = (*E)->FindClass(E, "android/content/Intent");
+        if (!cA || !cI || (*E)->ExceptionCheck(E)) break;
+        jmethodID mNew = (*E)->GetMethodID(E, cI, "<init>", "()V");
+        jmethodID mSetCls = (*E)->GetMethodID(E, cI, "setClassName", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;");
+        jmethodID mPutBool = (*E)->GetMethodID(E, cI, "putExtra", "(Ljava/lang/String;Z)Landroid/content/Intent;");
+        jmethodID mPutStr = (*E)->GetMethodID(E, cI, "putExtra", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;");
+        jmethodID mAddFlags = (*E)->GetMethodID(E, cI, "addFlags", "(I)Landroid/content/Intent;");
+        jmethodID mPkg = (*E)->GetMethodID(E, cA, "getPackageName", "()Ljava/lang/String;");
+        jmethodID mStart = (*E)->GetMethodID(E, cA, "startActivity", "(Landroid/content/Intent;)V");
+        if (!mNew || !mSetCls || !mPutBool || !mPutStr || !mAddFlags || !mPkg || !mStart || (*E)->ExceptionCheck(E)) break;
+        jstring pkg = (*E)->CallObjectMethod(E, a, mPkg);
+        jobject it = (*E)->NewObject(E, cI, mNew);
+        if (!pkg || !it || (*E)->ExceptionCheck(E)) break;
+        (*E)->CallObjectMethod(E, it, mSetCls, pkg, (*E)->NewStringUTF(E, "org.nx2a.nfshpr.launcher.MainActivity"));
+        (*E)->CallObjectMethod(E, it, mPutBool, (*E)->NewStringUTF(E, "in_game"), (jboolean)JNI_TRUE);
+        (*E)->CallObjectMethod(E, it, mPutStr, (*E)->NewStringUTF(E, "screen"), (*E)->NewStringUTF(E, "graphics"));
+        (*E)->CallObjectMethod(E, it, mAddFlags, (jint)(0x10000000 | 0x20000000)); /* NEW_TASK | SINGLE_TOP */
+        (*E)->CallVoidMethod(E, a, mStart, it);
+        if (!(*E)->ExceptionCheck(E)) LOG("[menu] opened launcher settings overlay (in-game)");
+    } while (0);
+    if ((*E)->ExceptionCheck(E)) (*E)->ExceptionClear(E);
+    if (detach) (*vm)->DetachCurrentThread(vm);
+}
+static void go_foreground(void) { if (!atomic_load(&g_running) || !atomic_exchange(&g_bg, 0)) return; hud_touch_reset(); settings_reload_live(); dm_gfx_suspend(0); hold_sync(); dm_focus_set(2); shake_sensor(1); }
 static void on_pause(ANativeActivity *a) { (void)a; go_background(); }
 // Back in front, the game is out of focus until the window has the input focus again (Android sends it after onResume): without this it stayed OutOfFocus for good,
 // and Blasphemous 2's Unity, which asks for focus notifications, kept its title paused and ignored every press after a trip to another app. A window losing focus while in
@@ -717,7 +798,7 @@ static int hud_btn_visible(const hud_btn_t *b, int lay, uint64_t hs) {
     if (!(hs & DM_HUD_ST_READY)) return 1;
     int loaded = (hs & DM_HUD_ST_LOADED) != 0;
     int in_race = loaded && ((hs & DM_HUD_ST_PLAYER_OK) != 0);
-    if (b->kind == HUD_KIND_LAYER || !strcmp(id, "_layer")) return in_race || lay != HUD_LAYER_MENU;
+    if (b->kind == HUD_KIND_LAYER || !strcmp(id, "_layer")) return 1;
     if (!strcmp(id, "pause") || !strcmp(id, "game_pause")) return 1;
     if (!strcmp(id, "heli") || !strcmp(id, "helicopter"))
         return in_race && (hs & DM_HUD_ST_WEAPONS_OK) && (hs & DM_HUD_W_HELI);
@@ -821,6 +902,7 @@ static void menu_do(int item) {
     else if (item == OVM_FPS) { atomic_store(&g_set_fps, !atomic_load(&g_set_fps)); settings_save(); }
     else if (item == OVM_MODE) { dm_set_opmode(dm_opmode() ? 0 : 1); settings_save(); }
     else if (item == OVM_FSR) { int f = !atomic_load(&g_set_fsr); atomic_store(&g_set_fsr, f); setenv("DM_VK_FSR", f ? "1" : "0", 1); settings_save(); }
+    else if (item == OVM_LAUNCHER_CFG) { dm_haptics_android_tap(); settings_save(); open_launcher_settings(g_act); return; }
     else if (item == OVM_COPY_LOG) { dm_copy_log_to_clipboard(); dm_overlay_redraw(); return; }
     else if (item == OVM_TAB) { menu_tab(atomic_load(&g_menu_tab) + 1); return; }
     else if (item == OVM_EDIT) { dm_haptics_android_tap(); ed_open(); return; }
@@ -1296,6 +1378,29 @@ static int hud_hit(float x, float y, float W, float H) {
     return best;
 }
 
+static int64_t g_layer_down_t = 0;
+static int g_layer_ptr = -1;
+static int g_layer_long_fired = 0;
+static void hud_touch_reset(void) {
+    g_layer_down_t = 0;
+    g_layer_ptr = -1;
+    g_layer_long_fired = 0;
+    memset(g_hud_ptr, 0, sizeof g_hud_ptr);
+    for (int i = 0; i < HUD_MAX_BTNS; i++) atomic_store(&g_hud_press_t[i], 0);
+    atomic_store(&g_hud_stick_x[0], 0); atomic_store(&g_hud_stick_y[0], 0);
+    atomic_store(&g_hud_stick_x[1], 0); atomic_store(&g_hud_stick_y[1], 0);
+    dm_input_set(0, 0, 0, 0, 0);
+}
+static void hud_layer_check_longpress(void) {
+    if (g_layer_down_t > 0 && !g_layer_long_fired && mono_ns() - g_layer_down_t >= 450000000LL) {
+        hud_touch_reset();
+        g_layer_long_fired = 1;
+        dm_haptics_android_tap();
+        settings_save();
+        open_launcher_settings(g_act);
+    }
+}
+
 static void touch_event_legacy(AInputEvent *e);
 static void touch_event(AInputEvent *e) {
     if (!dm_hud_active()) { touch_event_legacy(e); return; }
@@ -1306,12 +1411,30 @@ static void touch_event(AInputEvent *e) {
     size_t pc = AMotionEvent_getPointerCount(e);
     const hud_btn_t *btns = dm_hud_btns();
     int cnt = dm_hud_count();
+    if (act == AMOTION_EVENT_ACTION_DOWN) {
+        // Fresh primary touch: never allow a stale long-press state from before pause to swallow input
+        g_layer_long_fired = 0;
+        g_layer_down_t = 0;
+        g_layer_ptr = -1;
+    }
     if (act == AMOTION_EVENT_ACTION_DOWN || act == AMOTION_EVENT_ACTION_POINTER_DOWN) {
         int i = act == AMOTION_EVENT_ACTION_DOWN ? 0 : ai, id = AMotionEvent_getPointerId(e, (size_t)i) & 31;
         float x = AMotionEvent_getX(e, (size_t)i), y = AMotionEvent_getY(e, (size_t)i);
         int c = hud_hit(x, y, W, H);
         g_hud_ptr[id] = c + 1;
+        if (c >= 0 && c < cnt && btns[c].kind == HUD_KIND_LAYER) {
+            g_layer_down_t = mono_ns();
+            g_layer_ptr = id;
+            g_layer_long_fired = 0;
+        }
         if (!atomic_load(&g_overlay) && !atomic_load(&g_pads)) { atomic_store(&g_overlay, 1); dm_haptics_android_device(-1); }
+    }
+    hud_layer_check_longpress();
+    if (g_layer_long_fired) {
+        if (act == AMOTION_EVENT_ACTION_UP || act == AMOTION_EVENT_ACTION_CANCEL) {
+            g_layer_long_fired = 0; g_layer_down_t = 0; g_layer_ptr = -1;
+        }
+        return;
     }
     uint64_t btn = 0; int32_t lx = 0, ly = 0, rx = 0, ry = 0; int steer_l = 0, steer_r = 0; float sx = 0, sy = 0, rx_f = 0, ry_f = 0;
     int new_held[HUD_MAX_BTNS]; memset(new_held, 0, sizeof new_held);
@@ -1324,7 +1447,13 @@ static void touch_event(AInputEvent *e) {
         float x = AMotionEvent_getX(e, i), y = AMotionEvent_getY(e, i);
         int c = g_hud_ptr[id] - 1;
         if (lifted) {
-            if (c >= 0 && c < cnt && btns[c].kind == HUD_KIND_LAYER && act != AMOTION_EVENT_ACTION_CANCEL) switch_layer = 1;
+            if (c >= 0 && c < cnt && btns[c].kind == HUD_KIND_LAYER) {
+                if (!g_layer_long_fired && act != AMOTION_EVENT_ACTION_CANCEL) switch_layer = 1;
+                if (id == g_layer_ptr) { g_layer_down_t = 0; g_layer_ptr = -1; }
+                g_layer_long_fired = 0;
+            } else if (id == g_layer_ptr) {
+                g_layer_down_t = 0; g_layer_ptr = -1; g_layer_long_fired = 0;
+            }
             g_hud_ptr[id] = 0;
             continue;
         }
@@ -1658,7 +1787,9 @@ static void *input_thread(void *a) {
     for (;;) {
         int64_t now_t = mono_ns();
         int nav_active = g_nav_touch.latched_until > now_t;
-        ALooper_pollOnce(latched || nav_active ? 15 : -1, NULL, NULL, NULL);
+        int layer_hold = g_layer_down_t > 0 && !g_layer_long_fired;
+        ALooper_pollOnce(latched || nav_active || layer_hold ? 20 : -1, NULL, NULL, NULL);
+        hud_layer_check_longpress();
         if (g_nav_touch.latched_until && mono_ns() >= g_nav_touch.latched_until) {
             g_nav_touch.latched_until = 0;
             g_nav_touch.latched_btn = 0;

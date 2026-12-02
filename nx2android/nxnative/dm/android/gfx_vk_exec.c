@@ -42,7 +42,7 @@ void mtl_set_origin_lower_left(int on) { g_lower_left = on; }
 // one; the scissor is then never flipped and the winding follows nvn_mtl.m's. Drawn the other way, every blit flipped the picture (NEO docked: upside down)
 // and the winding had to be inverted. DM_VK_FLIPY=0 brings the old way back
 #include <dlfcn.h>
-static int g_flipy;
+static int g_flipy, g_no_cull, g_flip_front, g_refl_skip, g_mirror_skip;
 // Lower-left mode then stores the window image bottom-up (GL's rows), so the present flips it as nvn_mtl.m does (Celeste's MonoGame keeps NVN's default lower-left origin)
 int vk_window_bottom_up(void) { return g_lower_left && g_flipy; }
 static void state_reset(void) {
@@ -149,6 +149,10 @@ static void wait_event(volatile uint32_t *val, uint32_t m, uint32_t v) {
 }
 static void x_read(void) { const char *c = getenv("DM_VK_CB_DRAWS"); g_x_cbdraws = c ? atoi(c) : 128; g_sub_pass = 0;
     const char *fy = getenv("DM_VK_FLIPY"); g_flipy = !(fy && !atoi(fy));   // on unless DM_VK_FLIPY=0
+    { const char *nc = getenv("DM_VK_NOCULL"); g_no_cull = nc && atoi(nc) != 0; }
+    { const char *ff = getenv("DM_VK_FLIP_FRONT"); g_flip_front = ff && atoi(ff) != 0; }
+    { const char *rs = getenv("DM_VK_REFL_SKIP"); g_refl_skip = rs ? atoi(rs) : 0; if (g_refl_skip < 0) g_refl_skip = 0; }
+    { const char *ms = getenv("DM_VK_MIRROR_SKIP"); g_mirror_skip = ms ? atoi(ms) : 0; if (g_mirror_skip < 0) g_mirror_skip = 0; }
     if (g_x_listpasses) { g_x_listpasses = 0; setenv("DM_VK_TRACE_PASS", "-1", 1); }
     const char *tp = getenv("DM_VK_TRACE_PASS"); g_x_tracepass = tp ? atoi(tp) : -1;
     { const char *w = getenv("DM_VK_WATCH"); static char last[40]; if (!w || !*w || !strcmp(w, "0")) g_watch_off = -1;
@@ -319,6 +323,27 @@ static int pass_commit(void) {
     if (dim) g_lrz_prev = dim;
     if (g_lrz_touch && dim && P_da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) lrz_touch(dim, 0);
     void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws); vk_pass_ts(0, 0, 0, 0, 0);
+    // Deferred initial zero-clears (DM_PANVK_DEFER_CLEARS): fold a fresh target's zero-init directly into LOAD_OP_CLEAR.
+    if (V.opt_defer_clears) {
+        for (uint32_t i = 0; i < P_ri.colorAttachmentCount && i < 8; i++) {
+            vkimg_t *im = P_att[i].im;
+            if (!im || !im->needs_zero) continue;
+            if (P_ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
+                P_ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                memset(&P_ca[i].clearValue, 0, sizeof P_ca[i].clearValue);
+            }
+            im->needs_zero = 0;
+        }
+        if (P_att[8].im && P_att[8].im->needs_zero) {
+            if (P_ri.pDepthAttachment && P_da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
+                P_da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; P_da.clearValue.depthStencil.depth = 0;
+            }
+            if (P_ri.pStencilAttachment && P_sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
+                P_sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; P_sa.clearValue.depthStencil.stencil = 0;
+            }
+            P_att[8].im->needs_zero = 0;
+        }
+    }
     if (rp_on()) {
         rpkey k; memset(&k, 0, sizeof k); k.ncol = P_ri.colorAttachmentCount; k.samples = S.samples ? S.samples : 1;
         fbkey fk; memset(&fk, 0, sizeof fk); VkImageView views[9]; VkClearValue cv[9]; uint32_t na = 0;
@@ -586,7 +611,7 @@ static int begin_pass(void) {
         if (!S.rt_has_col[i]) continue;
         vkimg_t *im; VkImageView v = vk_tex_view(&S.rt_col[i], S.rt_has_cview[i] ? &S.rt_cview[i] : NULL, 0xff, 0, 1, &im);
         if (!v) continue;
-        vk_tex_prepare(cb, im);
+        vk_tex_prepare_attach(cb, im);
         uint32_t lv = S.rt_has_cview[i] && S.rt_cview[i].set_levels ? S.rt_cview[i].base_level : 0;
         uint32_t iw = im->w >> lv ? im->w >> lv : 1, ih = im->h >> lv ? im->h >> lv : 1;
         // a block-compressed texture drawn into through an uncompressed view (RGBA32UI over BC3: one texel per 4x4 block, Mario Kart 8 Deluxe compressing its
@@ -610,7 +635,7 @@ static int begin_pass(void) {
     if (S.rt_has_dep) {
         vkimg_t *im; VkImageView v = vk_tex_view(&S.rt_dep, S.rt_has_dview ? &S.rt_dview : NULL, 0xff, 0, 1, &im);
         if (v) {
-            vk_tex_prepare(cb, im);
+            vk_tex_prepare_attach(cb, im);
             uint32_t lv = S.rt_has_dview && S.rt_dview.set_levels ? S.rt_dview.base_level : 0;
             uint32_t iw = im->w >> lv ? im->w >> lv : 1, ih = im->h >> lv ? im->h >> lv : 1;
             if (iw < w) w = iw; if (ih < h) h = ih; samples = im->samples; have = 1;
@@ -718,7 +743,33 @@ static int clear_masked(const p_clear_color *c, VkRect2D r) {   // 1 = done
     g_bc_stale = 1;   // the next draw sets its viewport, scissor and bindings again (bc_fresh)
     return 1;
 }
+static int is_mirror_dim(uint32_t w, uint32_t h) {
+    if (w < 384 || w > 1280 || h < 96 || h > 320) return 0;
+    int diff = (int)w - (int)(h * 4);
+    return diff >= -4 && diff <= 4;   // 640x160 (16:9), 792x198 (ultrawide 720p), 1188x297 (ultrawide 1080p), 594x148 (540p)
+}
+static int refl_pass_skipped(void) {
+    if (g_refl_skip <= 0 && g_mirror_skip <= 0) return 0;
+    const tex_t *rt = S.rt_has_col[0] ? &S.rt_col[0] : (S.rt_has_dep ? &S.rt_dep : NULL);
+    if (!rt || (rt->d.flags & NVN_TEXTURE_FLAGS_DISPLAY)) return 0;
+    uint32_t w = rt->d.width, h = rt->d.height;
+    if (g_mirror_skip > 0 && is_mirror_dim(w, h)) {
+        return g_mirror_skip >= 99 || (g_tex_frame % (uint64_t)(g_mirror_skip + 1)) != 0;
+    }
+    if (g_refl_skip > 0 && w == h) {
+        int is_refl = (w == 256 || w == 128);
+        if (!is_refl && S.rt_has_col[0] && (w == 32 || w == 64)) {
+            const vkfmt_t *rf = vk_fmt(rt->d.format);
+            if (rf && rf->vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32) is_refl = 1;   // 32x32 cubemap convolution passes (30 passes, ~2.2 ms)
+        }
+        if (is_refl) {
+            return g_refl_skip >= 99 || (g_tex_frame % (uint64_t)(g_refl_skip + 1)) != 0;
+        }
+    }
+    return 0;
+}
 static void clear_color(const p_clear_color *c) {
+    if (refl_pass_skipped()) return;
     if (!begin_pass()) return;
     if (c->index < 0 || c->index >= S.ncol) return;
     p_clear_color mapped=*c;mapped.index=P_alias[c->index];c=&mapped;
@@ -741,6 +792,7 @@ static void clear_color(const p_clear_color *c) {
     if (r.rect.extent.width && r.rect.extent.height) vkCmdClearAttachments(vk_cmd(), 1, &a, 1, &r);
 }
 static void clear_ds(const p_clear_ds *c) {
+    if (refl_pass_skipped()) return;
     if (!begin_pass() || !S.daspect) return;
     VkImageAspectFlags as = (c->depth_mask ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (c->stencil_mask && (S.daspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
     as &= S.daspect; if (!as) return;
@@ -956,7 +1008,7 @@ static void *prewarm_thread(void *arg) {
 }
 static void prewarm_start(void) {
     const char *root = getenv("DM_ROOT"); if (!root) return;
-    char path[1024]; snprintf(path, sizeof path, "%s/vk_pipelines.bin", root);
+    char path[1024]; vk_driver_cache_path(path, sizeof path, root, "vk_pipelines");
     uint32_t hdr[2] = {PIPE_MAGIC, (uint32_t)sizeof(pkey)}, fh[2] = {0};
     FILE *f = fopen(path, "rb");
     if (f && fread(fh, sizeof fh, 1, f) == 1 && fh[0] == hdr[0] && fh[1] == hdr[1]) {
@@ -989,6 +1041,21 @@ static void build_dump(void) {   // (the crash handler: no locks, no allocation)
                 g_build[i].phase == 1 ? "making its shader modules" : "in the driver's pipeline compile", g_build[i].what); }
     if (!n) fprintf(stderr, "[dm] [vk] no pipeline was being built\n");
 }
+// Mali / PanVK does not support COLOR_ATTACHMENT_BLEND_BIT on 32-bit float formats (e.g. R32F shadow/depth targets).
+// Keeping native R32F avoids halving precision and doubling memory/bandwidth vs RGBA16F; pipelines drawing into
+// non-blendable color attachments drop blendEnable cleanly instead of failing pipeline creation.
+static int fmt_can_blend(VkFormat fmt) {
+    if (!fmt) return 1;
+    static VkFormat cf[32]; static uint8_t ok[32]; static int nc; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    for (int i = 0; i < nc; i++) if (cf[i] == fmt) { int r = ok[i]; pthread_mutex_unlock(&mu); return r; }
+    VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(V.pd, fmt, &fp);
+    int r = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+    if (nc < 32) { cf[nc] = fmt; ok[nc] = (uint8_t)r; nc++; }
+    pthread_mutex_unlock(&mu);
+    return r;
+}
+
 static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshader_t *const stg_in[3]) {
     VkPipeline p; vkshader_t *stg[3] = {stg_in[0], stg_in[1], stg_in[2] ? vk_shader_gs_topo(stg_in[2], (VkPrimitiveTopology)k->topo) : NULL};
     int bs = build_begin();
@@ -1030,8 +1097,11 @@ static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshade
     VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, NULL, 0, k->dt, k->dt && k->dw, cmpop(k->df), 0, k->st, sf, sb, 0, 1};
     if (flat & 2) { ds.depthTestEnable = ds.depthWriteEnable = ds.stencilTestEnable = 0; }
     VkPipelineColorBlendAttachmentState cba[8];
-    for (uint32_t i = 0; i < k->ncol; i++) cba[i] = (VkPipelineColorBlendAttachmentState){(k->blend_en >> i) & 1, bfac(k->bl[i].src), bfac(k->bl[i].dst), bop(k->bl[i].eq),
-        bfac(k->bl[i].srca), bfac(k->bl[i].dsta), bop(k->bl[i].eqa), k->wmask[i]};
+    for (uint32_t i = 0; i < k->ncol; i++) {
+        VkBool32 ben = ((k->blend_en >> i) & 1) && (!V.opt_native_r32f || fmt_can_blend((VkFormat)k->cfmt[i]));
+        cba[i] = (VkPipelineColorBlendAttachmentState){ben, bfac(k->bl[i].src), bfac(k->bl[i].dst), bop(k->bl[i].eq),
+            bfac(k->bl[i].srca), bfac(k->bl[i].dsta), bop(k->bl[i].eqa), k->wmask[i]};
+    }
     if (flat & 4) for (uint32_t i = 0; i < k->ncol; i++) { cba[i].blendEnable = 0; cba[i].colorWriteMask = 0xf; }
     if (!V.has_dual) for (uint32_t i = 0; i < k->ncol; i++) {   // (keys made before the fallback above, from a prewarm list: the same mapping)
         static const VkBlendFactor src0[4] = {VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA};
@@ -1506,10 +1576,11 @@ static void set_dynamic(VkCommandBuffer cb) {
     if (!BC_SAME(sm, S.smask)) { vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)S.smask[0]); vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, (uint32_t)S.smask[1]); memcpy(g_bc.sm, S.smask, sizeof g_bc.sm); }
     if (!BC_SAME(sw, S.swmask)) { vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)S.swmask[0]); vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, (uint32_t)S.swmask[1]); memcpy(g_bc.sw, S.swmask, sizeof g_bc.sw); }
     if (!BC_SAME(sr, S.sref)) { vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)S.sref[0]); vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, (uint32_t)S.sref[1]); memcpy(g_bc.sr, S.sref, sizeof g_bc.sr); }
-    if (!BC_SAME(po, S.pofs)) { vkCmdSetDepthBias(cb, S.pofs.units, S.pofs.clamp, S.pofs.factor); g_bc.po = S.pofs; }
+    { p_poly_offset po = S.pofs;
+      if (S.pass_scale > 0 && S.pass_scale < 1.0f) po.factor /= S.pass_scale;
+      if (!BC_SAME(po, po)) { vkCmdSetDepthBias(cb, po.units, po.clamp, po.factor); g_bc.po = po; } }
     if (fresh || !g_bc.line) { vkCmdSetLineWidth(cb, 1.0f); g_bc.line = 1; }
 }
-static int g_no_cull = -1;
 // When the driver refuses a submission (vkEndCommandBuffer), the next ones find the draw it refuses: only draws below a limit are recorded, the limit
 // bisected between a submission that passed and one that failed; the draw found is logged with its whole state (vk_bisect_result, gfx_vk_core.c)
 int g_bis_on, g_bis_lo, g_bis_hi, g_bis_trace = -1, g_bis_var; static int g_draw_i;   // g_bis_var: the change tried on the found draw (1 depth bias values 0, 2 no depth bias, 3 dummy textures, 4 vertex offset 0, 5 zero vertex buffer, 6 a new pass)
@@ -1561,6 +1632,7 @@ static int prepare_draw(int prim, int indexed) {
     // A program may have no fragment stage (a depth-only draw: NVN binds by stage mask, and Metroid Dread draws about nine a frame so in its intro; nvn_mtl.m makes them vertex-only pipelines):
     // drawn with no fragment shader and no colour written (Vulkan leaves colour outputs undefined without one), as before only rasterizer-discard draws were
     if (!S.sh[0]) { g_vkst.skip_prog++; VKRED_ONCE(50, "draw with a program whose shaders are not in the bundle: skipped"); return 0; }
+    if (refl_pass_skipped()) return 0;
     if (g_x_nogs && S.sh[2]) return 0;
     if (g_x_skipsize[0]) { const tex_t *t = S.rt_has_col[0] ? &S.rt_col[0] : S.rt_has_dep ? &S.rt_dep : NULL;
         if (t) { char w[24]; snprintf(w, sizeof w, "%ux%u", t->d.width, t->d.height); const char *hit = strstr(g_x_skipsize, w); size_t wl = strlen(w);
@@ -1601,14 +1673,15 @@ static int prepare_draw(int prim, int indexed) {
     if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) g_tracing = 1;
     uint64_t t0 = tick();
     VkCommandBuffer cb = vk_cmd();
-    if (g_no_cull < 0) g_no_cull = getenv("DM_VK_NOCULL") != NULL;
     pkey k; memset(&k, 0, sizeof k);
     for (int i = 0; i < 3; i++) k.key[i] = S.sh[i] ? S.sh[i]->key : 0;
     k.topo = topo(prim); k.restart = S.prim_restart && (k.topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || k.topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP || k.topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) && indexed;
     k.raster_discard = S.rast_discard; k.alt = (uint32_t)g_spv_alt; k.cull = g_no_cull ? 0 : S.poly.cull;
     // counter-clockwise front faces in Vulkan's framebuffer: Vulkan's clip space has y down, Metal's up (nvn_mtl.m: CCW when (front == CCW) != lower left), and the
-    // lower-left origin mode flips the viewport again, so CCW when (front == CCW) == lower left. Taken as given, upper-left games (NEO) culled their ground and walls
-    k.front = ((S.poly.front == NVN_FRONT_FACE_CCW) == (g_lower_left != 0)) != (g_flipy != 0); k.mode = S.poly.mode; k.depth_clamp = S.depth_clamp;
+    // lower-left origin mode flips the viewport again, so CCW when (front == CCW) == lower left. DM_VK_FLIP_FRONT=1 inverts winding where a game/driver needs it.
+    k.front = ((S.poly.front == NVN_FRONT_FACE_CCW) == (g_lower_left != 0)) != (g_flipy != 0);
+    if (g_flip_front) k.front = !k.front;
+    k.mode = S.poly.mode; k.depth_clamp = S.depth_clamp;
     k.bias_en = (S.poly.offset_en & (S.poly.mode == 0 ? 1 : S.poly.mode == 1 ? 2 : 4)) != 0;
     if (var == 2) k.bias_en = 0;
     if (var == 8) k.raster_discard = 1;   // no fragment shader in the pipeline
@@ -1648,7 +1721,7 @@ static int prepare_draw(int prim, int indexed) {
         k.cfmt[i] = S.cfmt[i];
         k.wmask[i] = S.cfmt[i] && S.sh[1] ? (S.chmask.mask >> (4 * i)) & 0xf : 0;   // no fragment shader: no colour written
         const vkfmt_t *f = S.rt_has_col[i] ? vk_fmt(S.rt_col[i].d.format) : NULL;
-        if (((S.color.blend_en >> i) & 1) && f && !f->is_int) {
+        if (((S.color.blend_en >> i) & 1) && f && !f->is_int && (!V.opt_native_r32f || fmt_can_blend((VkFormat)S.cfmt[i]))) {
             k.blend_en |= 1u << i;
             k.bl[i].src = S.blend[i].src_rgb; k.bl[i].dst = S.blend[i].dst_rgb; k.bl[i].srca = S.blend[i].src_a; k.bl[i].dsta = S.blend[i].dst_a; k.bl[i].eq = S.blend[i].eq_rgb; k.bl[i].eqa = S.blend[i].eq_a;
         }

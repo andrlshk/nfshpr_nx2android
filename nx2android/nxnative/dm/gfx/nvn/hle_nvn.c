@@ -207,13 +207,14 @@ NVN(nvnMemoryPoolBuilderSetFlags, void, NVNmemoryPoolBuilder *b, int f) { ((pool
 static uint8_t *vpool_reserve(const pool_t *o); static void vpool_release(const pool_t *o);   // sparse virtual pools, see MapVirtual
 static void replay_lock(void); static void replay_unlock(void);   // the replay's state, from a game thread (see "Asynchronous replay")
 static void nvn_drain(void);
+__attribute__((weak)) void vk_pool_hint_flags(int flags) { (void)flags; }
 __attribute__((weak)) void vk_pool_set_flags(const void *mem, int flags) { (void)mem; (void)flags; }
 __attribute__((weak)) void dm_perf_replay_thread(void) {}   // Android (perf_android.c): the replay thread's CPU placement   // Android's Vulkan host (gfx_vk_core.c): copied pools by their flags
 NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBuilder *b) {
     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
     o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size;
     if (!o->mem && (o->flags & 0x200)) { uint8_t *vr = vpool_reserve(o); if (vr) o->mem = vr; }   // a sparse virtual pool's own address range (see MapVirtual)
-    else if (o->mem) { replay_lock(); mtl_pool_add(o->mem, o->size); vk_pool_set_flags(o->mem, o->flags); replay_unlock(); nvn_dirty_add_range(o->mem, o->size); }
+    else if (o->mem) { replay_lock(); vk_pool_hint_flags(o->flags); mtl_pool_add(o->mem, o->size); vk_pool_set_flags(o->mem, o->flags); replay_unlock(); nvn_dirty_add_range(o->mem, o->size); }
     if (!o->mem && !(o->flags & 0x200)) LOG("[RED] MemoryPoolInitialize: non-virtual pool has no storage flags=%#x size=%#llx", o->flags, o->size);
     if (getenv("DM_NVN_VLOG")) { LOG("[nvn] MemoryPool %p mem=%p size=%#llx flags=%#x", (void *)p, (void *)o->mem, (unsigned long long)o->size, o->flags); void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0)); }
     OLOG("MemoryPool %p mem=%p size=%#llx flags=%#x", (void *)p, (void *)o->mem, o->size, o->flags);
@@ -1898,6 +1899,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         int lag = 0; for (int i = 0; i < lag_k; i++) if (o->presents % (uint64_t)lag_n[i] < (uint64_t)lag_run[i]) lag += lag_ms[i];
         if (lag) usleep((useconds_t)lag * 1000);
     }
+    { extern void dm_perf_main_thread(void) __attribute__((weak)); static int main_pinned; if (!main_pinned) { main_pinned = 1; if (dm_perf_main_thread) dm_perf_main_thread(); } }
     gfx_enter();
     uint64_t t0 = now_ns();
     if (idx >= 0 && idx < o->ntex && idx < 4) {
@@ -2553,6 +2555,31 @@ static int write_region_bl(const tex_t *t, unsigned level, unsigned layer, const
     size_t wb = (size_t)((r->width + bw - 1) / bw) * (size_t)bpb, hb = (size_t)((r->height + bh - 1) / bh);
     if (x0 + wb > row_bytes || y0 + hb > rows) return -1;
     uint32_t lb = nvn_tex_level_gobs(&t->d, level) * 64; if (lb < row_bytes) lb = row_bytes;   // the row as laid out (padded in a sparse texture's tiled levels)
+    // Whole-level writes (e.g. streaming video frames): swizzle in a cached staging buffer and flush with
+    // one contiguous memcpy so uncached Mali AHB pools avoid hundreds of thousands of 16-byte scattered writes.
+    if (x0 == 0 && y0 == 0 && wb == row_bytes && hb == rows && slices == 1) {
+        uint32_t bh_g = 1u << th, bd_g = 1u << td;
+        uint64_t blk_sz = (uint64_t)((lb + 63u) / 64u) * ((rows + 8u * bh_g - 1u) / (8u * bh_g)) * (512ull * bh_g * bd_g);
+        uint64_t lvl_sz = t->L.size > base ? t->L.size - base : 0;
+        if (blk_sz > 0 && blk_sz <= lvl_sz && blk_sz <= (32u << 20)) {
+            static __thread uint8_t *g_wt_stage; static __thread size_t g_wt_cap;
+            if (blk_sz > g_wt_cap) {
+                uint8_t *nb = realloc(g_wt_stage, (size_t)blk_sz);
+                if (nb) { g_wt_stage = nb; g_wt_cap = (size_t)blk_sz; }
+            }
+            if (g_wt_stage && g_wt_cap >= blk_sz) {
+                for (size_t y = 0; y < hb; y++)
+                    for (size_t x = 0; x < wb;) {
+                        size_t n = 16 - x % 16; if (n > wb - x) n = wb - x;
+                        uint64_t off = nvn_bl_offset((uint32_t)x, (uint32_t)y, 0, lb, rows, th, td);
+                        if (off + n <= blk_sz) memcpy(g_wt_stage + off, src + y * row + x, n);
+                        x += n;
+                    }
+                memcpy(t->mem + base, g_wt_stage, (size_t)blk_sz);
+                return 0;
+            }
+        }
+    }
     for (size_t y = 0; y < hb; y++)
         for (size_t x = 0; x < wb;) {   // 16-byte runs are contiguous within a GOB
             uint32_t bx = x0 + (uint32_t)x; size_t n = 16 - bx % 16; if (n > wb - x) n = wb - x;

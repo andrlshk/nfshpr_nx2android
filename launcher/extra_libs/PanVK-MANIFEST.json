@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "driver": "Mesa PanVK (JimVulkan r10, Vulkan 1.4.363)",
+  "source": "Extracted from BioShock Classic Android port v0.2.1-dev (phys-winner/pc_decomp_bs1) and patched with tools/panvk-jm-occlusion-elf.patch",
+  "min_android_api": 30,
+  "required_page_size": 4096,
+  "files": {
+    "libvulkan_panfrost.so": {
+      "role": "Base PanVK 1.4.363 ICD (Valhall CSF / Mali-G615 & Bifrost/Valhall JM)",
+      "bytes": 24355056,
+      "sha256": "04bde80d79916b6934fda15cc2aeb0a59e2a395a4eb564f3a7dece35d5e54492"
+    },
+    "libvulkan_panfrost_jm.so": {
+      "role": "JM-patched PanVK 1.4.363 ICD (adds PAN_ARCH==7 deferred occlusion availability while keeping CSF/G615 identical)",
+      "bytes": 24354736,
+      "sha256": "a9906207e384860bba518e044c581a687e8228c016c549111fbba16b93876451"
+    }
+  }
+}

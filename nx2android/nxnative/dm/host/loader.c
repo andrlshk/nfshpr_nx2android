@@ -185,10 +185,17 @@ static void apply_runtime_mods(module_t *m) {
         if (ae && *ae) aspect = strtof(ae, NULL);
 #ifdef __ANDROID__
         if (!(aspect > 1.78f)) {
-            ANativeWindow *w = dm_front_window ? dm_front_window() : NULL;
-            int ww = w ? ANativeWindow_getWidth(w) : 0;
-            int hh = w ? ANativeWindow_getHeight(w) : 0;
-            if (ww > 0 && hh > 0) aspect = ww > hh ? (float)ww / (float)hh : (float)hh / (float)ww;
+            // Wait briefly for Android's on_window_created() so ultrawide aspect is never missed on fast restarts.
+            for (int tries = 0; tries < 160; tries++) {
+                ANativeWindow *w = dm_front_window ? dm_front_window() : NULL;
+                int ww = w ? ANativeWindow_getWidth(w) : 0;
+                int hh = w ? ANativeWindow_getHeight(w) : 0;
+                if (ww > 0 && hh > 0) {
+                    aspect = ww > hh ? (float)ww / (float)hh : (float)hh / (float)ww;
+                    break;
+                }
+                usleep(5000);
+            }
         }
 #endif
         if (!(aspect >= 1.78f && aspect <= 4.0f)) {
